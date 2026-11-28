@@ -4,30 +4,18 @@
 {
   description = "tsnixcache — Nix binary cache over local + tsnet";
 
-  inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
-    flake-utils.url = "github:numtide/flake-utils";
-    flake-checks.url = "github:kradalby/flake-checks";
-    flake-checks.inputs.nixpkgs.follows = "nixpkgs";
-    # Headscale provides the control plane for the tsnet integration test.
-    headscale.url = "github:juanfont/headscale";
-    headscale.inputs.nixpkgs.follows = "nixpkgs";
-    headscale.inputs.flake-checks.follows = "flake-checks";
-    # nix-darwin provides the launchd-based client module for macOS.
-    nix-darwin.url = "github:nix-darwin/nix-darwin";
-    nix-darwin.inputs.nixpkgs.follows = "nixpkgs";
-  };
-
+  # Inputs are tack pins (.tack/pins.toml); `tack update` moves them.
   outputs =
-    {
-      self,
-      nixpkgs,
-      flake-utils,
-      flake-checks,
-      headscale,
-      nix-darwin,
-    }:
+    { self, ... }@args:
     let
+      inputs = (import ./.tack) { overrides = args.tackOverrides or { }; };
+      inherit (inputs)
+        nixpkgs
+        flake-utils
+        kranix
+        headscale
+        nix-darwin
+        ;
       supportedSystems = [
         "aarch64-darwin"
         "aarch64-linux"
@@ -37,7 +25,7 @@
       tsnixcacheClientModule = import ./nix/module-client.nix;
       tsnixcacheClientDarwinModule = import ./nix/module-client-darwin.nix;
 
-      fc = flake-checks.lib;
+      fc = kranix.lib;
 
       # Formatters need the project's toolchain: a wrapped older Go would try
       # downloading its replacement inside the networkless formatting sandbox.

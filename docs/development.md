@@ -39,7 +39,7 @@ nix run .#generate
 | Garnix                                     | x86 Linux packages and NixOS VMs                                                            |
 | GitHub Actions                             | Native ARM Linux and Darwin checks; Darwin module and lifecycle tests                       |
 
-Changes to `flake.lock` also trigger native checks. Fuzz targets and benchmarks
+Changes to `.tack/pins.lock.json` also trigger native checks. Fuzz targets and benchmarks
 supplement deterministic ownership, cancellation, and lifecycle regressions.
 
 ## Formatting and dependencies
