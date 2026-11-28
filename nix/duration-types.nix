@@ -3,16 +3,17 @@
 
 {
   pkgs,
-  fc,
+  kn,
   common,
+  callApp,
 }:
 let
   inherit (pkgs) lib;
   types = import ./lib.nix { inherit lib; };
   corpus = builtins.fromJSON (builtins.readFile ../cli/testdata/durations.json);
-  server = import ./module-server.nix;
-  linux = import ./module-client.nix;
-  darwin = import ./module-client-darwin.nix;
+  server = import ./module-server.nix { inherit callApp; };
+  linux = import ./module-client.nix { inherit callApp; };
+  darwin = import ./module-client-darwin.nix { inherit callApp; };
   options = [
     {
       module = server;
@@ -122,7 +123,7 @@ let
   ) options;
   result = pkgs.writeText "tsnixcache-module-durations.json" (builtins.toJSON cases);
 in
-fc.goTest (
+kn.goTest (
   common
   // {
     name = "tsnixcache-duration-contract";
