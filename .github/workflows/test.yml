@@ -37,7 +37,7 @@ jobs:
         run: nix build --fallback -L .#nativeChecks
       - name: contributor hooks for lock-only and source changes
         run: |
-          nix develop --command prek run --files flake.lock
+          nix develop --command prek run --files .tack/pins.lock.json
           nix develop --command prek run --files cmd/tsnixcache/main.go
           nix develop --command prek run --all-files
       - name: build Darwin example module

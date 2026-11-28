@@ -42,7 +42,7 @@ repos:
         name: nix build checks (non-VM)
         entry: nix build --no-write-lock-file --fallback .#nativeChecks
         language: system
-        files: ^(flake\.(nix|lock)|flakehashes\.json|go\.(mod|sum)|pyproject\.toml|nix/tests/.*\.py)$
+        files: ^(flake\.nix|\.tack/pins\.lock\.json|flakehashes\.json|go\.(mod|sum)|pyproject\.toml|nix/tests/.*\.py)$
         pass_filenames: false
 
       - id: vendor-hash
