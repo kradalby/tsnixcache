@@ -100,9 +100,10 @@ cat >"${SESSION_DIR}/hook.nix" <<'EOF'
 { url, root }:
 let
   self = builtins.getFlake root;
+  inputs = import "${self}/.tack" { };
   system = builtins.currentSystem;
-  pkgs = self.inputs.nixpkgs.legacyPackages.${system};
-  darwin = self.inputs.nix-darwin.lib.darwinSystem {
+  pkgs = inputs.nixpkgs.legacyPackages.${system};
+  darwin = inputs.nix-darwin.lib.darwinSystem {
     modules = [
       self.darwinModules.tsnixcache-client
       {
