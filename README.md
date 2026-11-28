@@ -35,7 +35,6 @@ Enable the NixOS server module:
 { inputs, ... }:
 {
   imports = [ inputs.tsnixcache.nixosModules.tsnixcache ];
-  nixpkgs.overlays = [ inputs.tsnixcache.overlays.default ];
 
   services.tsnixcache = {
     enable = true;
@@ -74,7 +73,6 @@ Enable the NixOS client module with the public key printed above:
 { inputs, ... }:
 {
   imports = [ inputs.tsnixcache.nixosModules.tsnixcache-client ];
-  nixpkgs.overlays = [ inputs.tsnixcache.overlays.default ];
 
   services.tsnixcache-client = {
     enable = true;

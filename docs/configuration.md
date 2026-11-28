@@ -9,8 +9,8 @@ inputs.tsnixcache = {
 };
 ```
 
-Add the overlay to each system configuration as shown below. It provides
-`pkgs.tsnixcache`, which is the default package used by all modules.
+The modules build tsnixcache on the host's nixpkgs with the flake's pinned Go;
+no overlay is needed.
 
 ## Generate a signing key
 
@@ -40,7 +40,6 @@ Import the NixOS module:
 { inputs, ... }:
 {
   imports = [ inputs.tsnixcache.nixosModules.tsnixcache ];
-  nixpkgs.overlays = [ inputs.tsnixcache.overlays.default ];
 
   services.tsnixcache = {
     enable = true;
@@ -86,7 +85,6 @@ Use the public key printed during server setup:
 { inputs, ... }:
 {
   imports = [ inputs.tsnixcache.nixosModules.tsnixcache-client ];
-  nixpkgs.overlays = [ inputs.tsnixcache.overlays.default ];
 
   services.tsnixcache-client = {
     enable = true;
@@ -109,7 +107,6 @@ Import the Darwin client module instead:
 { inputs, ... }:
 {
   imports = [ inputs.tsnixcache.darwinModules.tsnixcache-client ];
-  nixpkgs.overlays = [ inputs.tsnixcache.overlays.default ];
 
   services.tsnixcache-client = {
     enable = true;
@@ -211,24 +208,24 @@ On NixOS, a custom `watch.stateDir` must be
 
 ### Server
 
-| Option             | Default                                 | Purpose                                                   |
-| ------------------ | --------------------------------------- | --------------------------------------------------------- |
-| `enable`           | `false`                                 | Enable the server.                                        |
-| `package`          | `pkgs.tsnixcache`                       | Package to run. Add the overlay before using the default. |
-| `signKeyFile`      | `null`                                  | Secret signing key path. Nix store paths are rejected.    |
-| `priority`         | `30`                                    | Cache priority. Lower values win.                         |
-| `listen`           | Loopback without tsnet; otherwise `[ ]` | Plain listeners.                                          |
-| `localWrite`       | `false`                                 | Accept unauthenticated writes on plain listeners.         |
-| `tsnet`            | `[ ]`                                   | Tailnet listeners with grant-controlled writes.           |
-| `store`            | `""`                                    | Root of a self-contained store.                           |
-| `db`               | `/nix/var/nix/db/db.sqlite`             | Nix database opened read-only.                            |
-| `storeDir`         | `/nix/store`                            | Store directory.                                          |
-| `gcrootDir`        | `/nix/var/nix/gcroots/tsnixcache`       | Roots for imported paths.                                 |
-| `spoolDir`         | `/var/cache/tsnixcache/spool`           | Incoming NAR and compressed-cache storage.                |
-| `maxNarSize`       | 16 GiB                                  | Maximum decoded NAR size.                                 |
-| `serveCompression` | `"none"`                                | Serve NARs as `"none"` or `"zstd"`.                       |
-| `gc.rules`         | `[ ]`                                   | Disk threshold and minimum root-age rules.                |
-| `gc.interval`      | `"5m"`                                  | How often to check GC rules.                              |
+| Option             | Default                                 | Purpose                                                |
+| ------------------ | --------------------------------------- | ------------------------------------------------------ |
+| `enable`           | `false`                                 | Enable the server.                                     |
+| `package`          | tsnixcache from this flake              | Package to run.                                        |
+| `signKeyFile`      | `null`                                  | Secret signing key path. Nix store paths are rejected. |
+| `priority`         | `30`                                    | Cache priority. Lower values win.                      |
+| `listen`           | Loopback without tsnet; otherwise `[ ]` | Plain listeners.                                       |
+| `localWrite`       | `false`                                 | Accept unauthenticated writes on plain listeners.      |
+| `tsnet`            | `[ ]`                                   | Tailnet listeners with grant-controlled writes.        |
+| `store`            | `""`                                    | Root of a self-contained store.                        |
+| `db`               | `/nix/var/nix/db/db.sqlite`             | Nix database opened read-only.                         |
+| `storeDir`         | `/nix/store`                            | Store directory.                                       |
+| `gcrootDir`        | `/nix/var/nix/gcroots/tsnixcache`       | Roots for imported paths.                              |
+| `spoolDir`         | `/var/cache/tsnixcache/spool`           | Incoming NAR and compressed-cache storage.             |
+| `maxNarSize`       | 16 GiB                                  | Maximum decoded NAR size.                              |
+| `serveCompression` | `"none"`                                | Serve NARs as `"none"` or `"zstd"`.                    |
+| `gc.rules`         | `[ ]`                                   | Disk threshold and minimum root-age rules.             |
+| `gc.interval`      | `"5m"`                                  | How often to check GC rules.                           |
 
 Each `tsnet` entry accepts `hostname`, `authKeyFile`, `dir`, `port`, `tls`, and
 `controlUrl`. The hostname defaults to `tsnixcache` and the port to 80. TLS is
@@ -248,7 +245,7 @@ These options exist in both client modules.
 | Option                  | Default                        | Purpose                                          |
 | ----------------------- | ------------------------------ | ------------------------------------------------ |
 | `enable`                | `false`                        | Enable cache substitution.                       |
-| `package`               | `pkgs.tsnixcache`              | Package to install and run.                      |
+| `package`               | tsnixcache from this flake     | Package to install and run.                      |
 | `substituters`          | `[ "http://tsnixcache" ]`      | Cache URLs added to Nix.                         |
 | `publicKey`             | Required                       | Signing key trusted for this cache.              |
 | `postBuildHook.enable`  | `false`                        | Push exact build outputs.                        |

@@ -1,6 +1,8 @@
 # Copyright (c) 2026 Kristoffer Dalby
 # SPDX-License-Identifier: BSD-3-Clause
 
+# callApp builds the package on the host's pkgs with the flake's pinned Go.
+{ callApp }:
 {
   config,
   lib,
@@ -26,9 +28,9 @@ in
 
     package = lib.mkOption {
       type = lib.types.package;
-      default = pkgs.tsnixcache;
-      defaultText = lib.literalExpression "pkgs.tsnixcache";
-      description = "tsnixcache package to use; the flake's overlays.default provides pkgs.tsnixcache.";
+      default = callApp pkgs;
+      defaultText = lib.literalMD "tsnixcache built on the host's nixpkgs with the flake's pinned Go";
+      description = "tsnixcache package to use.";
     };
 
     substituters = lib.mkOption {

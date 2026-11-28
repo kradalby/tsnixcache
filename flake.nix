@@ -4,11 +4,25 @@
 {
   description = "tsnixcache — Nix binary cache over local + tsnet";
 
-  # Inputs are tack pins (.tack/pins.toml); `tack update` moves them.
+  # Inputs are tack pins (.tack/pins.toml); `tack update` moves them. These
+  # placeholders only let plain flakes `follows` them (manic-systems/tack#260).
+  inputs = {
+    empty = {
+      url = "file+https://raw.githubusercontent.com/NixOS/nixpkgs/619c39f6eac5d1ed6b8f073a9414baf7034b2356/nixos/tests/empty-file";
+      flake = false;
+    };
+    nixpkgs.follows = "empty";
+    go.follows = "empty";
+    flake-utils.follows = "empty";
+  };
+
   outputs =
     { self, ... }@args:
     let
-      inputs = (import ./.tack) { overrides = args.tackOverrides or { }; };
+      inputs = (import ./.tack) {
+        overrides = args.tackOverrides or { };
+        flakeInputs = args;
+      };
       inherit (inputs)
         nixpkgs
         flake-utils
@@ -21,36 +35,22 @@
         "aarch64-linux"
         "x86_64-linux"
       ];
-      tsnixcacheModule = import ./nix/module-server.nix;
-      tsnixcacheClientModule = import ./nix/module-client.nix;
-      tsnixcacheClientDarwinModule = import ./nix/module-client-darwin.nix;
+      kn = kranix.lib;
 
-      fc = kranix.lib;
+      callApp = pkgs: kn.callGoApp pkgs inputs.go ./package.nix { };
 
-      # Formatters need the project's toolchain: a wrapped older Go would try
-      # downloading its replacement inside the networkless formatting sandbox.
-      goToolsOverlay = final: prev: {
-        gofumpt = prev.gofumpt.override { buildGoModule = final.buildGoLatestModule; };
-        gotools = prev.gotools.override {
-          buildGoModule = final.buildGoLatestModule;
-          go = final.go_latest;
-        };
-      };
-
-      version = "0.1.0";
-      # GET /version serves cache.Version, which stays "dev" unless the linker
-      # sets it. A dirty tree has no shortRev, and dirtyShortRev changes on
-      # every edit — which would relink the binary for a README typo — so a
-      # working tree just says "dev".
-      rev = self.shortRev or "dev";
+      tsnixcacheModule = import ./nix/module-server.nix { inherit callApp; };
+      tsnixcacheClientModule = import ./nix/module-client.nix { inherit callApp; };
+      tsnixcacheClientDarwinModule = import ./nix/module-client-darwin.nix { inherit callApp; };
 
       commonFor = pkgs: {
-        inherit pkgs version;
+        inherit pkgs;
         root = ./.;
         pname = "tsnixcache";
         vendorHash = (builtins.fromJSON (builtins.readFile ./flakehashes.json)).vendor.sri;
-        goPkg = pkgs.go_latest;
-        subPackages = [ "cmd/tsnixcache" ];
+        # go.dev's newest Go; nixpkgs lags it.
+        goSource = inputs.go;
+        package = callApp pkgs;
         embedDirs = [ ./db/schema.sql ];
         prettier = true;
         fmtExts = [
@@ -73,22 +73,7 @@
             "-ci"
           ];
         };
-        env = {
-          CGO_ENABLED = "0";
-        };
-        ldflags = [ "-X github.com/kradalby/tsnixcache/cache.Version=${version}-${rev}" ];
       };
-
-      tsnixcacheFor =
-        pkgs:
-        (fc.goBuild (commonFor pkgs)).overrideAttrs (_: {
-          meta = {
-            description = "Nix binary cache that serves from /nix/store and accepts pushes via standard HTTP protocol";
-            homepage = "https://github.com/kradalby/tsnixcache";
-            license = pkgs.lib.licenses.bsd3;
-            mainProgram = "tsnixcache";
-          };
-        });
     in
     {
       nixosModules = {
@@ -102,11 +87,8 @@
         default = tsnixcacheClientDarwinModule;
       };
 
-      # The modules default services.*.package to pkgs.tsnixcache, so a
-      # consumer that adds this overlay can import them without threading a
-      # package through by hand.
       overlays.default = final: _prev: {
-        tsnixcache = tsnixcacheFor final;
+        tsnixcache = callApp final;
       };
 
       # Example darwin system that exercises the client module end to end; the
@@ -121,7 +103,6 @@
             nixpkgs.hostPlatform = "aarch64-darwin";
             services.tsnixcache-client = {
               enable = true;
-              package = self.packages.aarch64-darwin.tsnixcache;
               publicKey = "tsnixcache-test:n6oyzsk5CB0YItBWUcWC4Crc0g9phL2nB7Tz/Q2QjtU=";
               postBuildHook.enable = true;
               watch.enable = true;
@@ -133,33 +114,23 @@
     // flake-utils.lib.eachSystem supportedSystems (
       system:
       let
-        pkgs = import nixpkgs {
-          inherit system;
-          overlays = [ goToolsOverlay ];
-        };
+        pkgs = nixpkgs.legacyPackages.${system};
         common = commonFor pkgs;
-        tsnixcache = tsnixcacheFor pkgs;
+        tsnixcache = common.package;
+        tools = kn.goDevTools common;
 
         # The dashboard generator is a separate binary (cmd/dashboard) so the
         # server build never pulls in the Grafana Foundation SDK. It emits the
         # tsnixcache Grafana dashboard as a bare JSON model on stdout.
-        dashboard =
-          (fc.goBuild (
-            common
-            // {
-              pname = "tsnixcache-dashboard";
-              subPackages = [ "cmd/dashboard" ];
-              ldflags = [ ];
-            }
-          )).overrideAttrs
-            (_: {
-              meta = {
-                description = "Generate the tsnixcache Grafana dashboard JSON";
-                homepage = "https://github.com/kradalby/tsnixcache";
-                license = pkgs.lib.licenses.bsd3;
-                mainProgram = "dashboard";
-              };
-            });
+        dashboard = tsnixcache.overrideAttrs (old: {
+          pname = "tsnixcache-dashboard";
+          subPackages = [ "cmd/dashboard" ];
+          ldflags = [ ];
+          meta = old.meta // {
+            description = "Generate the tsnixcache Grafana dashboard JSON";
+            mainProgram = "dashboard";
+          };
+        });
 
         # Runs the generator and captures only the dashboard JSON, so a Nix
         # consumer (e.g. services.grafana provisioning) can point at this
@@ -223,14 +194,16 @@
               generate = "generate";
             };
 
-        formatter = fc.formatter common;
+        formatter = kn.formatter common;
 
         devShells.default = pkgs.mkShell {
           buildInputs = with pkgs; [
-            go_latest
-            golangci-lint
-            gofumpt
-            gotools
+            tools.go
+            tools.golangci-lint
+            tools.gofumpt
+            tools.gotools
+            tools.gopls
+            tools.govulncheck
             gotestsum
             treefmt
             nixfmt
@@ -240,11 +213,9 @@
             bzip2
             prek
             sqlc
-            gopls
             gnumake
             prettier
             shfmt
-            govulncheck
             ruff
             pyright
             uv
@@ -253,11 +224,18 @@
         };
 
         checks = {
-          build = fc.goBuild common;
+          build = tsnixcache;
 
-          hook-args = import ./nix/tests/hook-args.nix { inherit pkgs; };
+          hook-args = import ./nix/tests/hook-args.nix { inherit pkgs callApp; };
 
-          duration-types = import ./nix/duration-types.nix { inherit pkgs fc common; };
+          duration-types = import ./nix/duration-types.nix {
+            inherit
+              pkgs
+              kn
+              common
+              callApp
+              ;
+          };
 
           # -race needs cgo, which it gets from stdenv's C compiler and Go's
           # default CGO_ENABLED=1: goTest builds a plain mkDerivation, so
@@ -265,7 +243,7 @@
           # differential against a real `nix-store --dump` — the best test in
           # the repo — otherwise skips itself and takes upload.Closure's
           # coverage with it.
-          gotest = fc.goTest (
+          gotest = kn.goTest (
             common
             // {
               goRace = true;
@@ -285,7 +263,7 @@
               testEnv = "export NIX_CONFIG='experimental-features = nix-command'";
             }
           );
-          generate = fc.goGenerate (
+          generate = kn.goGenerate (
             common
             // {
               extraSrc = [
@@ -294,13 +272,13 @@
               ];
               nativeCheckInputs = [
                 pkgs.sqlc
-                pkgs.gofumpt
-                pkgs.gotools
+                tools.gofumpt
+                tools.gotools
               ];
             }
           );
           coverage =
-            (fc.goTest (
+            (kn.goTest (
               common
               // {
                 goRace = true;
@@ -321,7 +299,7 @@
                 installPhase = "cp coverage.out $out";
               });
           golangci-lint =
-            (fc.goLint (
+            (kn.goLint (
               common
               // {
                 extraSrc = [
@@ -342,7 +320,7 @@
                   pyright
                 '';
               });
-          formatting = fc.goFormat common;
+          formatting = kn.goFormat common;
         }
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           github-actions-lifecycle = pkgs.testers.nixosTest (

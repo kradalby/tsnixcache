@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Kristoffer Dalby
 # SPDX-License-Identifier: BSD-3-Clause
 
-{ pkgs }:
+{ pkgs, callApp }:
 let
   inherit (pkgs) lib;
   recorder = pkgs.writeScriptBin "tsnixcache" ''
@@ -74,8 +74,8 @@ let
         ) urls
       )
       [
-        ../module-client.nix
-        ../module-client-darwin.nix
+        (import ../module-client.nix { inherit callApp; })
+        (import ../module-client-darwin.nix { inherit callApp; })
       ];
   manifest = pkgs.writeText "tsnixcache-hook-cases.json" (builtins.toJSON cases);
 in
