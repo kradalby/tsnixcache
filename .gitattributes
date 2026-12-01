@@ -4,3 +4,10 @@
 flake.lock linguist-generated
 go.sum linguist-generated
 flakehashes.json linguist-generated
+
+# Generated: GitHub collapses these in pull request diffs.
+.tack/default.nix linguist-generated
+.tack/pins.lock.json linguist-generated
+flake.lock linguist-generated
+go.sum linguist-generated
+flakehashes.json linguist-generated
