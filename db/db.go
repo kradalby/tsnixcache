@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Kristoffer Dalby
-// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-License-Identifier: EUPL-1.2
 
 // Package db persists watcher discoveries and retry state.
 package db

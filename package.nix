@@ -21,7 +21,7 @@ buildGoModule (finalAttrs: {
   meta = {
     description = "Nix binary cache that serves from /nix/store and accepts pushes via standard HTTP protocol";
     homepage = "https://github.com/kradalby/tsnixcache";
-    license = lib.licenses.bsd3;
+    license = lib.licenses.eupl12;
     mainProgram = "tsnixcache";
   };
 })

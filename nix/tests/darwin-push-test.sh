@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Kristoffer Dalby
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: EUPL-1.2
 
 # Functional macOS auto-push test: exercises the watch daemon (directory notifications) and the
 # post-build-hook against a chroot-store cache, the two mechanisms the darwin

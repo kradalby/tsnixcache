@@ -61,6 +61,6 @@ those exceptions. Prose and user-facing strings use British spelling.
 
 ## Licensing
 
-The project uses the BSD 3-Clause licence. The NAR reader and writer in `nar/`
-derive from Tailscale's implementation and carry their own BSD 3-Clause
-headers.
+The project uses the EUPL-1.2. The NAR reader and writer in `nar/`
+derive from Tailscale's implementation and keep their BSD 3-Clause headers;
+see [NOTICE](../NOTICE).
