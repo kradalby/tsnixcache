@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Kristoffer Dalby
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: EUPL-1.2
 
 # Best-effort post-build-hook: a build must succeed even when the cache is
 # unreachable. No server node — the hook points at a dead address.

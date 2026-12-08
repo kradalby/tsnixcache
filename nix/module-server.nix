@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Kristoffer Dalby
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: EUPL-1.2
 
 # callApp builds the package on the host's pkgs with the flake's pinned Go.
 { callApp }:

@@ -106,4 +106,4 @@ private data. Grant push access only to machines you trust as builders.
 
 ## Licence
 
-BSD 3-Clause. See [LICENSE](LICENSE).
+EUPL-1.2. See [LICENSE](LICENSE).

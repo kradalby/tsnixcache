@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Kristoffer Dalby
-// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-License-Identifier: EUPL-1.2
 
 // Package upload streams Nix store paths to a tsnixcache server over the HTTP
 // binary-cache protocol (PUT /nar + PUT /{hash}.narinfo), with per-path transfer

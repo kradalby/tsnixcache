@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Kristoffer Dalby
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: EUPL-1.2
 
 # A registered tsnet node must come back after a restart whatever its auth key
 # file holds by then: the key only joins the node, as with tailscaled. headscale

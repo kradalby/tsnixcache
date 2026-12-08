@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Kristoffer Dalby
-// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-License-Identifier: EUPL-1.2
 
 // Package humanise formats byte counts and transfer rates for human-readable
 // logs and CLI output. The standard library has no such formatter and a whole

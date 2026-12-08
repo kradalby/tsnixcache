@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Kristoffer Dalby
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: EUPL-1.2
 
 {
   description = "tsnixcache — Nix binary cache over local + tsnet";
@@ -145,7 +145,7 @@
               meta = {
                 description = "tsnixcache Grafana dashboard JSON for file-based provisioning";
                 homepage = "https://github.com/kradalby/tsnixcache";
-                license = pkgs.lib.licenses.bsd3;
+                license = pkgs.lib.licenses.eupl12;
               };
             }
             ''
