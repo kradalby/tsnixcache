@@ -4,6 +4,8 @@
 package main
 
 import (
+	"flag"
+	"io"
 	"log/slog"
 	"os"
 
@@ -11,7 +13,16 @@ import (
 )
 
 func main() {
-	err := grafana.Run(os.Stdout)
+	alerts := flag.String("alerts", "", "print the Prometheus alert rules for this scrape job instead of the dashboard")
+
+	flag.Parse()
+
+	run := grafana.Run
+	if *alerts != "" {
+		run = func(w io.Writer) error { return grafana.RunAlerts(w, *alerts) }
+	}
+
+	err := run(os.Stdout)
 	if err != nil {
 		slog.Error("generate dashboard", "err", err)
 		os.Exit(1)

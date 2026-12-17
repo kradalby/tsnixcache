@@ -1,0 +1,77 @@
+# Copyright (c) 2026 Kristoffer Dalby
+# SPDX-License-Identifier: EUPL-1.2
+
+# promtool tests for `dashboard -alerts tsnixcache`; the flake check writes
+# that to tsnixcache.rules.yaml beside this file.
+rule_files:
+  - tsnixcache.rules.yaml
+evaluation_interval: 1m
+tests:
+  - name: a store above 97% pages after an hour, at 97% it does not
+    interval: 1m
+    input_series:
+      - series: 'tsnixcache_store_disk_total_bytes{instance="tsnixcache:80", job="tsnixcache"}'
+        values: "100x80"
+      - series: 'tsnixcache_store_disk_used_bytes{instance="tsnixcache:80", job="tsnixcache"}'
+        values: "97x10 98x70"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: TsnixcacheDiskFull
+        exp_alerts: []
+      - eval_time: 60m
+        alertname: TsnixcacheDiskFull
+        exp_alerts: []
+      - eval_time: 75m
+        alertname: TsnixcacheDiskFull
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              instance: tsnixcache:80
+              job: tsnixcache
+            exp_annotations:
+              summary: tsnixcache store disk 98% full
+              description: GC is not keeping up (or is broken) on tsnixcache:80; builds will start failing when the store fills.
+  - name: a GC error warns at once and clears an hour after errors stop
+    interval: 1m
+    input_series:
+      - series: 'tsnixcache_gc_errors_total{op="collect", instance="tsnixcache:80", job="tsnixcache"}'
+        values: "0x10 1x200"
+      - series: 'process_start_time_seconds{instance="tsnixcache:80", job="tsnixcache"}'
+        values: "0x210"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: TsnixcacheGCErrors
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: TsnixcacheGCErrors
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              op: collect
+              instance: tsnixcache:80
+              job: tsnixcache
+            exp_annotations:
+              summary: tsnixcache GC reporting errors
+              description: Garbage collection on the nix cache is failing; disk-full follows if this persists.
+      - eval_time: 200m
+        alertname: TsnixcacheGCErrors
+        exp_alerts: []
+  - name: the first scrape already shows an error after a restart
+    interval: 1m
+    input_series:
+      - series: 'tsnixcache_gc_errors_total{op="statfs", instance="tsnixcache:80", job="tsnixcache"}'
+        values: "1x30"
+      - series: 'process_start_time_seconds{instance="tsnixcache:80", job="tsnixcache"}'
+        values: "0x30"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: TsnixcacheGCErrors
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              op: statfs
+              instance: tsnixcache:80
+              job: tsnixcache
+            exp_annotations:
+              summary: tsnixcache GC reporting errors
+              description: Garbage collection on the nix cache is failing; disk-full follows if this persists.
