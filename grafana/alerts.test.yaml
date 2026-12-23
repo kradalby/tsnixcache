@@ -75,3 +75,39 @@ tests:
             exp_annotations:
               summary: tsnixcache GC reporting errors
               description: Garbage collection on the nix cache is failing; disk-full follows if this persists.
+  - name: a scrape gap does not make an old error look new
+    interval: 1m
+    input_series:
+      - series: 'tsnixcache_gc_errors_total{op="collect", instance="tsnixcache:80", job="tsnixcache"}'
+        values: "1x130 _x20 1x120"
+      - series: 'process_start_time_seconds{instance="tsnixcache:80", job="tsnixcache"}'
+        values: "-90000x130 _x20 -90000x120"
+    alert_rule_test:
+      - eval_time: 200m
+        alertname: TsnixcacheGCErrors
+        exp_alerts: []
+  - name: a restart that errors again keeps the old process's 1
+    interval: 1m
+    input_series:
+      - series: 'tsnixcache_gc_errors_total{op="collect", instance="tsnixcache:80", job="tsnixcache"}'
+        values: "1x200"
+      - series: 'process_start_time_seconds{instance="tsnixcache:80", job="tsnixcache"}'
+        values: "-90000x120 7260x80"
+    alert_rule_test:
+      - eval_time: 120m
+        alertname: TsnixcacheGCErrors
+        exp_alerts: []
+      - eval_time: 125m
+        alertname: TsnixcacheGCErrors
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              op: collect
+              instance: tsnixcache:80
+              job: tsnixcache
+            exp_annotations:
+              summary: tsnixcache GC reporting errors
+              description: Garbage collection on the nix cache is failing; disk-full follows if this persists.
+      - eval_time: 185m
+        alertname: TsnixcacheGCErrors
+        exp_alerts: []
