@@ -9,6 +9,7 @@ require (
 	github.com/grafana/grafana-foundation-sdk/go v0.0.20
 	github.com/juanfont/headscale v0.29.4
 	github.com/klauspost/compress v1.20.1
+	github.com/kradalby/kra/promrules v0.0.0-20261223173620-326a3cf9afb7
 	github.com/mattn/go-isatty v0.0.24
 	github.com/peterbourgon/ff/v4 v4.0.0-beta.1
 	github.com/prometheus/client_golang v1.24.1

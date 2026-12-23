@@ -25,7 +25,7 @@ url = "gh:NixOS/nixpkgs/nixpkgs-unstable"
 url = "gh:numtide/flake-utils"
 
 [inputs.kranix]
-url = "kra:kranix"
+url = "kra:kranix/prometheus-rules"
 
 # Control plane for the tsnet VM tests.
 [inputs.headscale]

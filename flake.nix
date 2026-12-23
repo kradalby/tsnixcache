@@ -91,6 +91,16 @@
         tsnixcache = callApp final;
       };
 
+      # The alert rules for one fleet: a rules file for services.prometheus.ruleFiles.
+      # job is the fleet's scrape job for tsnixcache; every selector carries it.
+      lib.prometheusRules =
+        { pkgs, job }:
+        pkgs.runCommand "tsnixcache.rules.yaml" { } ''
+          ${
+            self.packages.${pkgs.stdenv.hostPlatform.system}.dashboard
+          }/bin/dashboard -alerts ${pkgs.lib.escapeShellArg job} > $out
+        '';
+
       # Example darwin system that exercises the client module end to end; the
       # macOS CI builds its toplevel to validate the launchd plist and nix.conf
       # the module generates. watch is enabled here so its plist is built too.
@@ -321,6 +331,21 @@
                 '';
               });
           formatting = kn.goFormat common;
+          # promtool check + test, and no alert without a test.
+          prometheus-rules = kn.prometheusRules {
+            inherit pkgs;
+            name = "tsnixcache";
+            src = pkgs.runCommand "tsnixcache-alerts" { } ''
+              mkdir $out
+              cp ${
+                self.lib.prometheusRules {
+                  inherit pkgs;
+                  job = "tsnixcache";
+                }
+              } $out/tsnixcache.rules.yaml
+              cp ${./grafana/alerts.test.yaml} $out/tests.yaml
+            '';
+          };
         }
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           github-actions-lifecycle = pkgs.testers.nixosTest (
