@@ -72,11 +72,12 @@ const pathCountTimeout = 2 * time.Second
 // in-flight upload.
 const ZstdCacheSubdir = "zstd-cache"
 
-// zstdCacheMaxBytes caps the compressed NARs kept on the spool filesystem. NAR
+// zstdCacheMaxBytes caps the compressed NARs kept on the spool filesystem. It is
+// large because every eviction costs a later client a full compression. NAR
 // reads are unauthenticated (auth exempts safe methods), so without a budget a
 // tailnet peer walking hash parts makes the server write a compressed copy of
 // the whole store here, and the idle TTL never catches up.
-const zstdCacheMaxBytes = 4 << 30 // 4 GiB
+const zstdCacheMaxBytes = 50 << 30 // 50 GiB
 
 // zstdWait bounds how long a compression queues for a slot before the server
 // sheds it. Shedding is the better answer: a narinfo falls back to advertising

@@ -204,7 +204,7 @@ const (
 		"on the same used-bytes arithmetic as the store panel beside it. The spool is " +
 		"often a separate and much smaller filesystem, and it is the one that fills " +
 		"first: a pushed NAR lands here whole — up to 16 GiB — before it is verified " +
-		"and imported, and serving zstd keeps compressed copies here too, up to a 4 " +
+		"and imported, and serving zstd keeps compressed copies here too, up to a 50 " +
 		"GiB budget. When the gap between the lines falls below the largest NAR being " +
 		"pushed, the next push fails with no space left. Startup removes abandoned " +
 		"uploads; during normal operation the sweeper removes uploads idle for 24 " +
