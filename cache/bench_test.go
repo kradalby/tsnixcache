@@ -21,7 +21,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 
-	"github.com/kradalby/tsnixcache/narinfo"
 	"github.com/kradalby/tsnixcache/store"
 )
 
@@ -135,7 +134,7 @@ const (
 
 var errBenchResponse = errors.New("unexpected benchmark response")
 
-func BenchmarkNarInfoZstd(b *testing.B) {
+func BenchmarkNarZstd(b *testing.B) {
 	quietCacheBench(b)
 
 	for _, entropy := range []string{"low", benchHigh} {
@@ -145,12 +144,12 @@ func BenchmarkNarInfoZstd(b *testing.B) {
 					srv, infos := newZstdFixture(b, 32<<20, 1, entropy == benchHigh)
 					h := srv.Handler()
 
-					method := http.MethodGet
+					method, url := http.MethodGet, narURL(infos[0])
 					if mode == benchHead {
-						method = http.MethodHead
+						method, url = http.MethodHead, narInfoURL(infos[0])
 					}
 
-					req := httptest.NewRequestWithContext(b.Context(), method, narInfoURL(infos[0]), nil)
+					req := httptest.NewRequestWithContext(b.Context(), method, url, nil)
 					if mode == "warm" {
 						h.ServeHTTP(httptest.NewRecorder(), req)
 					}
@@ -179,10 +178,7 @@ func BenchmarkNarInfoZstd(b *testing.B) {
 						require.Empty(b, w.Header().Get("Content-Encoding"))
 						require.Empty(b, srv.zstdCache)
 					} else {
-						ni, err := narinfo.Parse(w.Body, filepath.Dir(infos[0].StorePath))
-						require.NoError(b, err)
-						require.Equal(b, compressZstd, ni.Compression)
-						b.ReportMetric(float64(ni.FileSize), "compressed-B")
+						b.ReportMetric(float64(w.Body.Len()), "compressed-B")
 						b.ReportMetric(float64(srv.zstdCacheBytes), "charged-B")
 					}
 				})
@@ -192,7 +188,7 @@ func BenchmarkNarInfoZstd(b *testing.B) {
 }
 
 // Each operation is eight compressed-cache misses; filesystem pages stay warm.
-func BenchmarkNarInfoZstdConcurrent(b *testing.B) {
+func BenchmarkNarZstdConcurrent(b *testing.B) {
 	quietCacheBench(b)
 
 	for _, entropy := range []string{"low", benchHigh} {
@@ -225,19 +221,10 @@ func BenchmarkNarInfoZstdConcurrent(b *testing.B) {
 
 								pi := infos[i%count]
 								w := httptest.NewRecorder()
-								h.ServeHTTP(w, httptest.NewRequestWithContext(b.Context(), http.MethodGet, narInfoURL(pi), nil))
+								h.ServeHTTP(w, httptest.NewRequestWithContext(b.Context(), http.MethodGet, narURL(pi), nil))
 
 								if w.Code != http.StatusOK {
 									return fmt.Errorf("%w: status %d", errBenchResponse, w.Code)
-								}
-
-								ni, err := narinfo.Parse(w.Body, filepath.Dir(pi.StorePath))
-								if err != nil {
-									return err
-								}
-
-								if ni.Compression != compressZstd {
-									return fmt.Errorf("%w: compression %s", errBenchResponse, ni.Compression)
 								}
 
 								return nil
@@ -311,15 +298,17 @@ func BenchmarkZstdEvictionParallelLookups(b *testing.B) {
 
 						for range 128 {
 							began := time.Now()
-							path, _, _, err := srv.getOrCreateZstdCache(b.Context(), hot)
+							lease, err := srv.acquireZstd(b.Context(), hot)
 							latencies[worker] = max(latencies[worker], time.Since(began))
-
-							if path != wantedPath {
-								return errBenchResponse
-							}
 
 							if err != nil {
 								return err
+							}
+
+							lease.Close()
+
+							if lease.entry.path != wantedPath {
+								return errBenchResponse
 							}
 						}
 

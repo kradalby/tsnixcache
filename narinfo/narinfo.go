@@ -458,9 +458,11 @@ func (n *NarInfo) Marshal() string {
 		b.WriteByte('\n')
 	}
 
-	b.WriteString("FileSize: ")
-	b.WriteString(strconv.FormatUint(n.FileSize, 10))
-	b.WriteByte('\n')
+	if n.FileSize != 0 {
+		b.WriteString("FileSize: ")
+		b.WriteString(strconv.FormatUint(n.FileSize, 10))
+		b.WriteByte('\n')
+	}
 
 	b.WriteString("NarHash: ")
 	b.WriteString(n.NarHash)
