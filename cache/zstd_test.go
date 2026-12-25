@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"net"
@@ -28,6 +29,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/kradalby/tsnixcache/narinfo"
+	"github.com/kradalby/tsnixcache/nixbase32"
 	"github.com/kradalby/tsnixcache/niximport"
 	"github.com/kradalby/tsnixcache/store"
 )
@@ -175,8 +177,61 @@ func TestZstdCloseWaitsForLease(t *testing.T) {
 	require.Equal(t, "reader", string(data))
 	lease.Close()
 	require.NoError(t, group.Wait())
-	require.NoFileExists(t, e.path)
-	require.Zero(t, srv.zstdCacheBytes)
+	require.FileExists(t, e.path)
+}
+
+func TestZstdCopiesSurviveRestart(t *testing.T) {
+	cfg := Config{SpoolDir: t.TempDir(), ServeCompression: compressionZstd, StoreDir: nixStoreDir}
+	dir := filepath.Join(cfg.SpoolDir, ZstdCacheSubdir)
+	now := time.Now()
+
+	build := func(srv *Server, name string, used time.Time) (*store.PathInfo, *zstdEntry) {
+		path := filepath.Join(t.TempDir(), name)
+		require.NoError(t, os.WriteFile(path, []byte(name), 0o600))
+
+		sum := sha256.Sum256([]byte(name))
+		pi := &store.PathInfo{NarHash: "sha256:" + nixbase32.EncodeToString(sum[:]), StorePath: path}
+
+		lease, err := srv.acquireZstd(t.Context(), pi)
+		require.NoError(t, err)
+		lease.Close()
+		require.NoError(t, os.Chtimes(lease.entry.path, used, used))
+
+		return pi, lease.entry
+	}
+
+	first := newCache(t, cfg)
+	recent, recentCopy := build(first, "recent", now.Add(-time.Minute))
+	_, idleCopy := build(first, "idle", now.Add(-time.Hour))
+	_, shortCopy := build(first, "short", now)
+	require.NoError(t, first.Close())
+	require.NoError(t, os.Truncate(shortCopy.path, 1))
+
+	unfinished := filepath.Join(dir, zstdPrefix+"123.tmp")
+	require.NoError(t, os.WriteFile(unfinished, nil, 0o600))
+
+	second := newCache(t, cfg)
+	require.NoFileExists(t, unfinished)
+	require.NoFileExists(t, shortCopy.path)
+	require.Len(t, second.zstdCache, 2)
+	require.Equal(t, recentCopy.charged+idleCopy.charged, second.zstdCacheBytes)
+
+	// The source is gone, so only the old copy can answer.
+	require.NoError(t, os.Remove(recent.StorePath))
+
+	path, fileHash, size, err := second.getOrCreateZstdCache(t.Context(), recent)
+	require.NoError(t, err)
+	require.Equal(t, recentCopy.path, path)
+	require.Equal(t, recentCopy.fileHash, fileHash)
+	require.Equal(t, recentCopy.size, size)
+
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	require.False(t, info.ModTime().Before(now), "a read must refresh the last use")
+
+	require.Equal(t, 1, second.SweepZstdCache(30*time.Minute))
+	require.NoFileExists(t, idleCopy.path)
+	require.FileExists(t, recentCopy.path)
 }
 
 // deadlineRecorder is a ResponseWriter that records how many bytes arrive

@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -31,6 +32,8 @@ import (
 
 const (
 	zstdOwnerName        = ".tsnixcache.lock"
+	zstdPrefix           = "tsnixcache-zstd-"
+	zstdSuffix           = ".nar.zstd"
 	zstdReservationChunk = 64 << 10
 )
 
@@ -66,6 +69,11 @@ func (l *zstdLease) Close() {
 	l.once.Do(func() {
 		if l.file != nil {
 			_ = l.file.Close()
+
+			// The mtime carries the last use across a restart. Best effort: a
+			// lost update only makes the copy look older.
+			now := time.Now()
+			_ = os.Chtimes(l.entry.path, now, now)
 		}
 
 		l.srv.zstdCacheMu.Lock()
@@ -95,24 +103,11 @@ func (srv *Server) initZstdCache() error {
 
 	srv.zstdOwner = f
 
-	entries, err := os.ReadDir(srv.zstdCacheDir)
-	if err == nil {
-		for _, entry := range entries {
-			if !entry.Type().IsRegular() || !strings.HasPrefix(entry.Name(), "tsnixcache-zstd-") {
-				continue
-			}
-
-			err = os.Remove(filepath.Join(srv.zstdCacheDir, entry.Name()))
-			if err != nil {
-				break
-			}
-		}
-	}
-
+	err = srv.loadZstdCache()
 	if err != nil {
 		_ = f.Close()
 
-		return fmt.Errorf("cache: clean compressed cache: %w", err)
+		return fmt.Errorf("cache: load compressed cache: %w", err)
 	}
 
 	srv.zstdCtx, srv.zstdCancel = context.WithCancel(context.Background())
@@ -120,7 +115,95 @@ func (srv *Server) initZstdCache() error {
 	return nil
 }
 
-// Close cancels builds and waits for readers before releasing directory ownership.
+// zstdName is the filename of a finished copy. It holds all a restart needs to
+// serve the copy again without reading it.
+func (e *zstdEntry) zstdName() string {
+	return fmt.Sprintf("%s%s-%s-%d%s", zstdPrefix, e.key, e.fileHash, e.size, zstdSuffix)
+}
+
+// parseZstdName reverses zstdName. It rejects builds that never finished.
+func parseZstdName(name string) (*zstdEntry, bool) {
+	rest, isCopy := strings.CutPrefix(name, zstdPrefix)
+	rest, finished := strings.CutSuffix(rest, zstdSuffix)
+
+	parts := strings.Split(rest, "-")
+	if !isCopy || !finished || len(parts) != 3 {
+		return nil, false
+	}
+
+	size, err := strconv.ParseUint(parts[2], 10, 64)
+	if err != nil {
+		return nil, false
+	}
+
+	narHash, isSHA256 := strings.CutPrefix(parts[0], "sha256:")
+	if !isSHA256 {
+		return nil, false
+	}
+
+	for _, hash := range []string{narHash, parts[1]} {
+		sum, err := nixbase32.DecodeString(hash)
+		if err != nil || len(sum) != sha256.Size {
+			return nil, false
+		}
+	}
+
+	return &zstdEntry{key: parts[0], fileHash: parts[1], size: size, charged: zstdCharge(size)}, true
+}
+
+// loadZstdCache takes over the copies a previous process finished and removes
+// the rest.
+func (srv *Server) loadZstdCache() error {
+	files, err := os.ReadDir(srv.zstdCacheDir)
+	if err != nil {
+		return err
+	}
+
+	var loaded []*zstdEntry
+
+	for _, file := range files {
+		if !file.Type().IsRegular() || !strings.HasPrefix(file.Name(), zstdPrefix) {
+			continue
+		}
+
+		path := filepath.Join(srv.zstdCacheDir, file.Name())
+
+		// Copies are not synced to disk, so one renamed just before a power
+		// loss can come back short.
+		e, ok := parseZstdName(file.Name())
+
+		info, err := file.Info()
+		if err != nil {
+			return err
+		}
+
+		if !ok || srv.zstdCache[e.key] != nil || uint64(info.Size()) != e.size { // #nosec G115 -- file sizes are nonnegative.
+			err = os.Remove(path)
+			if err != nil {
+				return err
+			}
+
+			continue
+		}
+
+		e.path, e.lastUsed = path, info.ModTime()
+		srv.zstdCache[e.key] = e
+		srv.zstdCacheBytes += e.charged
+		loaded = append(loaded, e)
+	}
+
+	slices.SortFunc(loaded, func(a, b *zstdEntry) int { return a.lastUsed.Compare(b.lastUsed) })
+
+	for _, e := range loaded {
+		e.lru = srv.zstdLRU.PushBack(e)
+	}
+
+	// Evicts down to the budget, which may have shrunk since.
+	return srv.reserveZstd(&zstdEntry{}, 0)
+}
+
+// Close cancels builds and waits for readers before releasing directory
+// ownership. Finished copies stay for the next process.
 func (srv *Server) Close() error {
 	srv.zstdCacheMu.Lock()
 	if srv.zstdClosed {
@@ -136,7 +219,6 @@ func (srv *Server) Close() error {
 	_ = srv.zstdGroup.Wait()
 	srv.zstdRequests.Wait()
 	srv.zstdLeases.Wait()
-	srv.SweepZstdCache(0)
 	srv.zstdCloseErr = srv.zstdOwner.Close()
 	close(srv.zstdCloseDone)
 
@@ -326,9 +408,13 @@ type zstdWriter struct {
 	file  *os.File
 }
 
+// zstdCharge is what a copy of size bytes counts against the budget.
+func zstdCharge(size uint64) uint64 {
+	return (size + zstdReservationChunk - 1) / zstdReservationChunk * zstdReservationChunk
+}
+
 func (w *zstdWriter) Write(p []byte) (int, error) {
-	end := w.entry.size + uint64(len(p))
-	charged := (end + zstdReservationChunk - 1) / zstdReservationChunk * zstdReservationChunk
+	charged := zstdCharge(w.entry.size + uint64(len(p)))
 
 	err := w.srv.reserveZstd(w.entry, charged-w.entry.charged)
 	if err != nil {
@@ -450,7 +536,7 @@ func (srv *Server) SweepZstdCache(maxIdle time.Duration) int {
 }
 
 func (srv *Server) compressToZstdCache(ctx context.Context, pi *store.PathInfo) (*zstdEntry, error) {
-	tmp, err := os.CreateTemp(srv.zstdCacheDir, "tsnixcache-zstd-*.nar.zstd")
+	tmp, err := os.CreateTemp(srv.zstdCacheDir, zstdPrefix+"*.tmp")
 	if err != nil {
 		return nil, err
 	}
@@ -487,6 +573,15 @@ func (srv *Server) compressToZstdCache(ctx context.Context, pi *store.PathInfo) 
 	}
 
 	e.fileHash = nixbase32.EncodeToString(hasher.Sum(nil))
+
+	path := filepath.Join(srv.zstdCacheDir, e.zstdName())
+
+	err = os.Rename(e.path, path)
+	if err != nil {
+		return nil, err
+	}
+
+	e.path = path
 	complete = true
 
 	return e, nil
