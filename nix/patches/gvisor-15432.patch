@@ -1,0 +1,49 @@
+Do not count segments RACK marked lost as in flight.
+Upstream: https://github.com/google/gvisor/pull/15432 (non-test code only).
+TODO(gvisor-patches): drop once the gVisor in go.mod contains it, see
+https://github.com/kradalby/tsnixcache/issues/14.
+
+diff --git a/pkg/tcpip/transport/tcp/rack.go b/pkg/tcpip/transport/tcp/rack.go
+index 100090f38..6a4db23a0 100644
+--- a/pkg/tcpip/transport/tcp/rack.go
++++ b/pkg/tcpip/transport/tcp/rack.go
+@@ -493,6 +493,9 @@ func (rc *rackControl) reorderTimerExpired() tcpip.Error {
+ // +checklocksexclude:rc.snd.rtt.rttMutex
+ func (rc *rackControl) DoRecovery(_ *segment, fastRetransmit bool) {
+ 	snd := rc.snd
++	// detectLoss may have marked more segments lost, which are no longer in
++	// flight.
++	snd.SetPipe()
+ 	if fastRetransmit {
+ 		snd.resendSegment()
+ 	}
+diff --git a/pkg/tcpip/transport/tcp/segment.go b/pkg/tcpip/transport/tcp/segment.go
+index dee7cbd90..197fe60e6 100644
+--- a/pkg/tcpip/transport/tcp/segment.go
++++ b/pkg/tcpip/transport/tcp/segment.go
+@@ -161,6 +161,8 @@ func (s *segment) clone() *segment {
+ 	t.rcvdTime = s.rcvdTime
+ 	t.xmitTime = s.xmitTime
+ 	t.xmitCount = s.xmitCount
++	t.acked = s.acked
++	t.lost = s.lost
+ 	t.ep = s.ep
+ 	t.qFlags = s.qFlags
+ 	t.dataMemSize = s.dataMemSize
+diff --git a/pkg/tcpip/transport/tcp/snd.go b/pkg/tcpip/transport/tcp/snd.go
+index 8de837010..a30a24bf1 100644
+--- a/pkg/tcpip/transport/tcp/snd.go
++++ b/pkg/tcpip/transport/tcp/snd.go
+@@ -1258,7 +1258,11 @@ func (s *sender) SetPipe() {
+ 			// NOTE: here we mark the whole segment as lost. We do not try
+ 			// and test every byte in our write buffer as we maintain our
+ 			// pipe in terms of outstanding packets and not bytes.
+-			if !s.ep.scoreboard.IsRangeLost(sb) {
++			//
++			// A segment RACK marked lost is not in flight either, as in
++			// Linux's tcp_packets_in_flight. IsLost alone needs SACKed data
++			// above the segment, which a tail loss never produces.
++			if !s1.lost && !s.ep.scoreboard.IsRangeLost(sb) {
+ 				pipe++
+ 			}
+ 			// SetPipe():
