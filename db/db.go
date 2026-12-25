@@ -46,11 +46,13 @@ var (
 type DB struct {
 	*dbsqlc.Queries
 
-	// Created distinguishes a new baseline from damaged existing state.
+	// Created distinguishes a new baseline from damaged existing state. It stays
+	// true across restarts until Initialize has recorded the baseline.
 	Created bool
 
-	sql  *sql.DB
-	lock *os.File
+	sql    *sql.DB
+	lock   *os.File
+	marker string
 }
 
 // Open acquires ownership and applies known schema migrations. Unknown schemas
@@ -81,7 +83,11 @@ func Open(ctx context.Context, path string) (_ *DB, retErr error) {
 		return nil, fmt.Errorf("db: acquire ownership: %w", err)
 	}
 
-	created, err := createState(path)
+	// The marker outlives a first start that stops before Initialize, so the
+	// next one does not mistake the unfinished state for damage.
+	marker := path + ".init"
+
+	created, err := createState(path, marker)
 	if err != nil {
 		return nil, err
 	}
@@ -126,7 +132,19 @@ func Open(ctx context.Context, path string) (_ *DB, retErr error) {
 		return nil, fmt.Errorf("db: apply state schema: %w", err)
 	}
 
-	return &DB{Queries: dbsqlc.New(sqlDB), Created: created, sql: sqlDB, lock: lock}, nil
+	d := &DB{Queries: dbsqlc.New(sqlDB), Created: created, sql: sqlDB, lock: lock, marker: marker}
+
+	return d.checkBaseline(ctx)
+}
+
+// Initialize records the discovery baseline. From here on, missing state is damage.
+func (d *DB) Initialize(ctx context.Context, arg dbsqlc.InitializeParams) error {
+	err := d.Queries.Initialize(ctx, arg)
+	if err != nil {
+		return fmt.Errorf("db: record baseline: %w", err)
+	}
+
+	return d.finishCreate()
 }
 
 // Close releases ownership only after SQLite has closed its connections.
@@ -163,6 +181,41 @@ func (d *DB) Maintain(ctx context.Context) error {
 	return nil
 }
 
+// checkBaseline removes a marker left by a stop between recording the baseline
+// and finishCreate.
+func (d *DB) checkBaseline(ctx context.Context) (*DB, error) {
+	if !d.Created {
+		return d, nil
+	}
+
+	_, err := d.Checkpoint(ctx)
+	if errors.Is(err, sql.ErrNoRows) {
+		return d, nil
+	}
+
+	if err != nil {
+		return nil, fmt.Errorf("db: inspect baseline: %w", err)
+	}
+
+	err = d.finishCreate()
+	if err != nil {
+		return nil, err
+	}
+
+	return d, nil
+}
+
+func (d *DB) finishCreate() error {
+	err := os.Remove(d.marker)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("db: finish creating state: %w", err)
+	}
+
+	d.Created = false
+
+	return nil
+}
+
 func preparePath(path string) (string, error) {
 	path, err := filepath.Abs(path)
 	if err != nil {
@@ -186,16 +239,26 @@ func preparePath(path string) (string, error) {
 	return path, nil
 }
 
-func createState(path string) (bool, error) {
-	// SQLite otherwise creates files using the process umask.
-	// #nosec G304 G703 -- configured path.
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR|unix.O_NOFOLLOW, 0o600)
-
-	created := err == nil
-	if errors.Is(err, os.ErrExist) {
-		f, err = os.OpenFile(path, os.O_RDWR|unix.O_NOFOLLOW, 0o600) // #nosec G304 G703 -- configured path.
+func createState(path, marker string) (bool, error) {
+	_, err := os.Lstat(path) // #nosec G703 -- configured path.
+	if errors.Is(err, os.ErrNotExist) {
+		err = os.WriteFile(marker, nil, 0o600) // #nosec G703 -- configured path.
 	}
 
+	if err != nil {
+		return false, fmt.Errorf("db: create state: %w", err)
+	}
+
+	_, err = os.Lstat(marker) // #nosec G703 -- configured path.
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, fmt.Errorf("db: create state: %w", err)
+	}
+
+	created := err == nil
+
+	// SQLite otherwise creates files using the process umask.
+	// #nosec G304 G703 -- configured path.
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|unix.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return false, fmt.Errorf("db: create state: %w", err)
 	}
