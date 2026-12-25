@@ -255,7 +255,8 @@ The server checks the spool every 10 minutes:
 - unpaired NAR uploads become eligible for removal after 24 hours without a
   write;
 - unused compressed NARs become eligible after 30 days without a read;
-- startup removes abandoned uploads and compressed NARs.
+- startup removes abandoned uploads and unfinished compressed NARs. Finished
+  ones survive a restart.
 
 The compressed cache has a 50 GiB file-data budget and evicts the least recently
 used files. It never grows beyond the space still free on the spool filesystem,

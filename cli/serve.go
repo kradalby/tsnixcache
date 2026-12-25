@@ -479,8 +479,9 @@ func runServe(ctx context.Context, cfg serveConfig) error {
 	// Build the importer.
 	imp := newImporter(cfg)
 
-	// Build the cache server. cache.New wipes whatever the last process left in
-	// the spool, so it has to run before anything can bind and spool afresh.
+	// Build the cache server. cache.New wipes the uploads and unfinished copies
+	// the last process left in the spool, so it has to run before anything can
+	// bind and spool afresh.
 	srv, err := cache.New(cache.Config{
 		Store:             st,
 		Signer:            signer,
