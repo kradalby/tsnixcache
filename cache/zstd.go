@@ -55,42 +55,120 @@ type zstdEntry struct {
 	check func() error
 }
 
+// zstdFlight is one build of a copy, shared by all requests for it. Readers
+// follow it while it is written, so a cold download starts at once.
 type zstdFlight struct {
-	done     chan struct{}
+	started  chan struct{} // Closed once file is set or the build has ended.
+	grew     chan struct{} // Closed and replaced when written or finished changes.
+	file     *os.File
+	written  int64
 	waiters  int
 	entry    *zstdEntry
 	err      error
 	finished bool
 }
 
+func (f *zstdFlight) signalLocked() {
+	close(f.grew)
+	f.grew = make(chan struct{})
+}
+
+// zstdLease is a reader's hold on a copy: a finished one (entry and file), or
+// one still being built (flight).
 type zstdLease struct {
-	srv   *Server
-	entry *zstdEntry
-	file  *os.File
-	once  sync.Once
+	srv    *Server
+	entry  *zstdEntry
+	file   *os.File
+	flight *zstdFlight
+	once   sync.Once
 }
 
 func (l *zstdLease) Close() {
 	l.once.Do(func() {
 		if l.file != nil {
 			_ = l.file.Close()
-
-			// The mtime carries the last use across a restart. Best effort: a
-			// lost update only makes the copy look older.
-			now := time.Now()
-			_ = os.Chtimes(l.entry.path, now, now)
 		}
 
 		l.srv.zstdCacheMu.Lock()
-		gone := l.srv.unpinZstdLocked(l.entry)
+
+		var (
+			e    = l.entry
+			gone bool
+		)
+
+		if l.flight != nil {
+			e, gone = l.flight.entry, l.srv.leaveFlightLocked(l.flight)
+		} else {
+			gone = l.srv.unpinZstdLocked(e)
+		}
 		l.srv.zstdCacheMu.Unlock()
 
-		if gone {
-			l.srv.deleteZstd(l.entry)
+		switch {
+		case gone:
+			l.srv.deleteZstd(e)
+		case e != nil:
+			// The mtime carries the last use across a restart. Best effort: a
+			// lost update only makes the copy look older.
+			now := time.Now()
+			_ = os.Chtimes(e.path, now, now)
 		}
 
 		l.srv.zstdLeases.Done()
 	})
+}
+
+// copyTo sends the copy to w, following it when it is still being built.
+func (l *zstdLease) copyTo(ctx context.Context, w io.Writer, flush func() error) error {
+	if l.flight == nil {
+		_, err := io.Copy(w, l.file)
+
+		return err
+	}
+
+	var off int64
+
+	buf := make([]byte, narDeadlineChunk)
+
+	for {
+		l.srv.zstdCacheMu.Lock()
+		written, grew := l.flight.written, l.flight.grew
+		finished, buildErr := l.flight.finished, l.flight.err
+		l.srv.zstdCacheMu.Unlock()
+
+		// Before the rest is sent: a failed build must not look complete.
+		if buildErr != nil {
+			return buildErr
+		}
+
+		for off < written {
+			n, err := l.flight.file.ReadAt(buf[:min(int64(len(buf)), written-off)], off)
+			if n == 0 && err != nil {
+				return err
+			}
+
+			_, err = w.Write(buf[:n])
+			if err != nil {
+				return err
+			}
+
+			off += int64(n)
+		}
+
+		if finished {
+			return nil
+		}
+
+		err := flush()
+		if err != nil {
+			return err
+		}
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-grew:
+		}
+	}
 }
 
 func (srv *Server) initZstdCache() error {
@@ -270,11 +348,36 @@ func (srv *Server) unpinZstdLocked(e *zstdEntry) bool {
 	return false
 }
 
+// zstdInfo returns the file hash and size of a finished copy.
+func (srv *Server) zstdInfo(narHash string) (string, uint64, bool) {
+	srv.zstdCacheMu.Lock()
+	defer srv.zstdCacheMu.Unlock()
+
+	e := srv.zstdCache[narHash]
+	if e == nil {
+		return "", 0, false
+	}
+
+	return e.fileHash, e.size, true
+}
+
+// zstdBusy reports whether a copy of a NAR of narSize bytes would have to queue
+// or might not fit the budget at all.
+func (srv *Server) zstdBusy(narHash string, narSize uint64) bool {
+	srv.zstdCacheMu.Lock()
+	defer srv.zstdCacheMu.Unlock()
+
+	return narSize > srv.zstdCacheLimit ||
+		srv.zstdFlights[narHash] == nil && len(srv.zstdFlights) >= cap(srv.zstdSem)
+}
+
+// acquireZstd returns a copy to read, starting a build when there is none. It
+// returns as soon as there is something to follow.
 func (srv *Server) acquireZstd(ctx context.Context, pi *store.PathInfo) (*zstdLease, error) {
 	for range 2 {
 		lease, err := srv.zstdLease(ctx, pi)
-		if err != nil {
-			return nil, err
+		if err != nil || lease.flight != nil {
+			return lease, err
 		}
 
 		if lease.entry.check != nil {
@@ -333,7 +436,7 @@ func (srv *Server) zstdLease(ctx context.Context, pi *store.PathInfo) (*zstdLeas
 			return nil, errZstdBusy
 		}
 
-		flight = &zstdFlight{done: make(chan struct{})}
+		flight = &zstdFlight{started: make(chan struct{}), grew: make(chan struct{}), waiters: 1}
 		srv.zstdFlights[pi.NarHash] = flight
 		srv.zstdGroup.Go(func() error { //nolint:contextcheck // Shared builds use the server lifetime.
 			srv.buildZstdFlight(pi, flight)
@@ -347,7 +450,7 @@ func (srv *Server) zstdLease(ctx context.Context, pi *store.PathInfo) (*zstdLeas
 
 	select {
 	case <-ctx.Done():
-	case <-flight.done:
+	case <-flight.started:
 	}
 
 	srv.zstdCacheMu.Lock()
@@ -361,26 +464,36 @@ func (srv *Server) zstdLease(ctx context.Context, pi *store.PathInfo) (*zstdLeas
 		err = errCacheClosed
 	}
 
-	var lease *zstdLease
-	if err == nil {
-		lease = srv.pinZstdLocked(flight.entry)
+	if err != nil {
+		gone := srv.leaveFlightLocked(flight)
+		srv.zstdCacheMu.Unlock()
+
+		if gone {
+			srv.deleteZstd(flight.entry)
+		}
+
+		return nil, err
 	}
 
-	gone := false
-
-	flight.waiters--
-	if flight.waiters == 0 && flight.finished {
-		gone = flight.entry != nil && srv.unpinZstdLocked(flight.entry)
-
-		delete(srv.zstdFlights, pi.NarHash)
-	}
+	srv.zstdLeases.Add(1)
 	srv.zstdCacheMu.Unlock()
 
-	if gone {
-		srv.deleteZstd(flight.entry)
+	return &zstdLease{srv: srv, flight: flight}, nil
+}
+
+// leaveFlightLocked drops one reader. The last one to leave a finished build
+// releases it, and must delete its entry when this reports true.
+func (srv *Server) leaveFlightLocked(flight *zstdFlight) bool {
+	flight.waiters--
+	if flight.waiters > 0 || !flight.finished {
+		return false
 	}
 
-	return lease, err
+	if flight.file != nil {
+		_ = flight.file.Close()
+	}
+
+	return flight.entry != nil && srv.unpinZstdLocked(flight.entry)
 }
 
 func (srv *Server) buildZstdFlight(pi *store.PathInfo, flight *zstdFlight) {
@@ -397,7 +510,7 @@ func (srv *Server) buildZstdFlight(pi *store.PathInfo, flight *zstdFlight) {
 
 	select {
 	case srv.zstdSem <- struct{}{}:
-		entry, err = srv.compressToZstdCache(ctx, pi)
+		entry, err = srv.compressToZstdCache(ctx, pi, flight)
 		<-srv.zstdSem
 	case <-ctx.Done():
 		err = ctx.Err()
@@ -406,40 +519,38 @@ func (srv *Server) buildZstdFlight(pi *store.PathInfo, flight *zstdFlight) {
 	}
 
 	srv.zstdCacheMu.Lock()
-	defer srv.zstdCacheMu.Unlock()
 
 	flight.entry, flight.err, flight.finished = entry, err, true
 	if entry != nil {
 		srv.zstdCache[pi.NarHash] = entry
-		if flight.waiters > 0 {
-			entry.pins = 1
-		} else {
-			entry.lastUsed = time.Now()
-			entry.lru = srv.zstdLRU.PushBack(entry)
-		}
+		entry.pins = 1
 	}
 
-	if flight.waiters == 0 {
-		delete(srv.zstdFlights, pi.NarHash)
+	// Off the list now, not when the last reader leaves: slow readers of a
+	// finished build must not count as pending builds.
+	delete(srv.zstdFlights, pi.NarHash)
+
+	if flight.file == nil {
+		close(flight.started)
 	}
 
-	close(flight.done)
-}
+	flight.signalLocked()
 
-func (srv *Server) getOrCreateZstdCache(ctx context.Context, pi *store.PathInfo) (string, string, uint64, error) {
-	lease, err := srv.acquireZstd(ctx, pi)
-	if err != nil {
-		return "", "", 0, err
+	// The build itself counted as a reader until here.
+	gone := srv.leaveFlightLocked(flight)
+	srv.zstdCacheMu.Unlock()
+
+	if gone {
+		srv.deleteZstd(entry)
 	}
-	defer lease.Close()
-
-	return lease.entry.path, lease.entry.fileHash, lease.entry.size, nil
 }
 
 type zstdWriter struct {
 	srv   *Server
 	entry *zstdEntry
 	file  *os.File
+
+	flight *zstdFlight
 }
 
 // zstdCharge is what a copy of size bytes counts against the budget.
@@ -458,7 +569,28 @@ func (w *zstdWriter) Write(p []byte) (int, error) {
 	n, err := w.file.Write(p)
 	w.entry.size += uint64(n) // #nosec G115 -- Write returns a nonnegative count.
 
-	return n, err
+	if err != nil {
+		return n, err
+	}
+
+	// Readers join only once there is a byte to send, so a build that fails
+	// before that can still answer with an error status.
+	w.srv.zstdCacheMu.Lock()
+	defer w.srv.zstdCacheMu.Unlock()
+
+	w.flight.written += int64(n)
+	if w.flight.file == nil {
+		w.flight.file, err = os.Open(w.entry.path)
+		if err != nil {
+			return n, err
+		}
+
+		close(w.flight.started)
+	}
+
+	w.flight.signalLocked()
+
+	return n, nil
 }
 
 // reserveZstd charges e for more bytes, evicting idle copies to make room. Free
@@ -588,7 +720,11 @@ func (srv *Server) SweepZstdCache(maxIdle time.Duration) int {
 	return removed
 }
 
-func (srv *Server) compressToZstdCache(ctx context.Context, pi *store.PathInfo) (*zstdEntry, error) {
+func (srv *Server) compressToZstdCache(
+	ctx context.Context,
+	pi *store.PathInfo,
+	flight *zstdFlight,
+) (*zstdEntry, error) {
 	tmp, err := os.CreateTemp(srv.zstdCacheDir, zstdPrefix+"*.tmp")
 	if err != nil {
 		return nil, err
@@ -606,7 +742,7 @@ func (srv *Server) compressToZstdCache(ctx context.Context, pi *store.PathInfo) 
 	}()
 
 	hasher := sha256.New()
-	writer := &zstdWriter{srv: srv, entry: e, file: tmp}
+	writer := &zstdWriter{srv: srv, entry: e, file: tmp, flight: flight}
 
 	enc, err := nixcompress.Encoder(ctx, io.MultiWriter(writer, hasher), compressionZstd, false)
 	if err != nil {

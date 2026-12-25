@@ -1138,6 +1138,15 @@ func TestServeZstdNarRoundTrip(t *testing.T) {
 func TestNarInfoZstdHashMatchesServedNar(t *testing.T) {
 	_, h, _, storeDir := newZstdTestServerDirs(t)
 
+	cold := getBytes(t, h, "/"+testHash+".narinfo")
+	require.Equal(t, http.StatusOK, cold.Code)
+	require.Contains(t, cold.Body.String(), "Compression: zstd\n")
+	require.NotContains(t, cold.Body.String(), "File", "no copy exists to describe yet")
+
+	// The first download makes the copy.
+	first := getBytes(t, h, "/nar/"+testHash+".nar.zstd")
+	require.Equal(t, http.StatusOK, first.Code)
+
 	ni := getBytes(t, h, "/"+testHash+".narinfo")
 	if ni.Code != http.StatusOK {
 		t.Fatalf("narinfo: expected 200, got %d", ni.Code)
@@ -1177,9 +1186,9 @@ func TestNarInfoZstdHashMatchesServedNar(t *testing.T) {
 func TestZstdCacheFilesLandInSpoolSubdir(t *testing.T) {
 	_, h, spoolDir := newZstdTestServer(t)
 
-	// Warm the cache via narinfo (which compresses to learn FileHash/FileSize).
-	if w := getBytes(t, h, "/"+testHash+".narinfo"); w.Code != http.StatusOK {
-		t.Fatalf("narinfo: expected 200, got %d", w.Code)
+	// A download makes the copy.
+	if w := getBytes(t, h, "/nar/"+testHash+".nar.zstd"); w.Code != http.StatusOK {
+		t.Fatalf("nar: expected 200, got %d", w.Code)
 	}
 
 	cacheDir := filepath.Join(spoolDir, ZstdCacheSubdir)
@@ -1233,8 +1242,8 @@ func TestZstdCacheStartupWipesOrphans(t *testing.T) {
 func TestSweepZstdCacheRemovesIdleKeepsFresh(t *testing.T) {
 	srv, h, spoolDir := newZstdTestServer(t)
 
-	if w := getBytes(t, h, "/"+testHash+".narinfo"); w.Code != http.StatusOK {
-		t.Fatalf("narinfo: expected 200, got %d", w.Code)
+	if w := getBytes(t, h, "/nar/"+testHash+".nar.zstd"); w.Code != http.StatusOK {
+		t.Fatalf("nar: expected 200, got %d", w.Code)
 	}
 
 	cacheDir := filepath.Join(spoolDir, ZstdCacheSubdir)
@@ -1364,44 +1373,22 @@ func writeAged(t *testing.T, path string, age time.Duration) {
 	}
 }
 
-// TestNarInfoHEADDoesNotCompress confirms a HEAD answers "do you have this"
-// without compressing the NAR: `tsnixcache push` HEADs every path in a closure,
-// so a no-op push must not cost a full-closure compression.
-func TestNarInfoHEADDoesNotCompress(t *testing.T) {
+// TestNarInfoDoesNotCompress confirms a lookup answers "do you have this"
+// without compressing the NAR: `tsnixcache push` HEADs, and an evaluation GETs,
+// every path in a closure, which must not cost a full-closure compression.
+func TestNarInfoDoesNotCompress(t *testing.T) {
 	_, h, spoolDir := newZstdTestServer(t)
 
 	cacheDir := filepath.Join(spoolDir, ZstdCacheSubdir)
 
-	req := httptest.NewRequestWithContext(context.Background(), http.MethodHead, "/"+testHash+".narinfo", nil)
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, req)
+	for _, method := range []string{http.MethodHead, http.MethodGet} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), method, "/"+testHash+".narinfo", nil))
+		require.Equal(t, http.StatusOK, w.Code)
 
-	if w.Code != http.StatusOK {
-		t.Fatalf("HEAD narinfo: expected 200, got %d", w.Code)
-	}
-
-	entries, err := readCacheFiles(cacheDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if len(entries) != 0 {
-		t.Errorf("HEAD compressed the NAR: %d file(s) in %s", len(entries), cacheDir)
-	}
-
-	// A GET still compresses, because its body advertises the compressed
-	// FileHash/FileSize a client will fetch.
-	if g := getBytes(t, h, "/"+testHash+".narinfo"); g.Code != http.StatusOK {
-		t.Fatalf("GET narinfo: expected 200, got %d", g.Code)
-	}
-
-	entries, err = readCacheFiles(cacheDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if len(entries) != 1 {
-		t.Errorf("GET narinfo: expected 1 cached zstd file, got %d", len(entries))
+		entries, err := readCacheFiles(cacheDir)
+		require.NoError(t, err)
+		require.Empty(t, entries, "%s compressed the NAR", method)
 	}
 }
 
@@ -1428,7 +1415,7 @@ func TestZstdCompressionIsSingleFlighted(t *testing.T) {
 	for i := range concurrency {
 		group.Go(func() error {
 			w := httptest.NewRecorder()
-			h.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, narInfoURL(infos[0]), nil))
+			h.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, narURL(infos[0]), nil))
 			responses[i] = w
 
 			return nil
@@ -1440,16 +1427,17 @@ func TestZstdCompressionIsSingleFlighted(t *testing.T) {
 		defer srv.zstdCacheMu.Unlock()
 
 		require.Len(c, srv.zstdFlights, 1)
-		require.Equal(c, concurrency, srv.zstdFlights[infos[0].NarHash].waiters)
+		// The build counts as one.
+		require.Equal(c, concurrency+1, srv.zstdFlights[infos[0].NarHash].waiters)
 	}, 5*time.Second, time.Millisecond)
 	release()
 	require.NoError(t, group.Wait())
 
 	for _, w := range responses {
 		require.Equal(t, http.StatusOK, w.Code)
-		ni, err := narinfo.Parse(w.Body, filepath.Dir(infos[0].StorePath))
-		require.NoError(t, err)
-		require.Equal(t, compressZstd, ni.Compression)
+
+		sum := sha256.Sum256(decodeZstd(t, w.Body.Bytes()))
+		require.Equal(t, infos[0].NarHash, "sha256:"+nixbase32.EncodeToString(sum[:]))
 	}
 
 	files, err := readCacheFiles(srv.zstdCacheDir)
@@ -1571,17 +1559,15 @@ func TestNarGenerationFailureAbortsConnection(t *testing.T) {
 	}
 }
 
-// TestZstdNarGenerationFailureIsCleanError confirms a zstd NAR that cannot be
-// built answers with a status instead of a torn connection: compression now
-// completes to the cache file before anything is written, so the failure is
-// still recoverable when it happens. Nothing partial reaches the client and no
-// half-written cache file is left behind.
+// TestZstdNarGenerationFailureBreaksResponse confirms a zstd NAR that cannot be
+// built never looks complete. The client follows the compression, so by the time
+// it fails the 200 is sent, and only a torn connection can report it.
 //
 // The 64 MiB payload is the point — a small one finishes compressing before the
 // failure, so only this size leaves the encoder's background block goroutines
 // running when it unwinds. They write to the cache file and are joined by
 // enc.Close; run with -race.
-func TestZstdNarGenerationFailureIsCleanError(t *testing.T) {
+func TestZstdNarGenerationFailureBreaksResponse(t *testing.T) {
 	ts := newBrokenNarServer(t, compressZstd, 64<<20)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -1600,17 +1586,9 @@ func TestZstdNarGenerationFailureIsCleanError(t *testing.T) {
 
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusInternalServerError {
-		t.Errorf("expected 500, got %s", resp.Status)
-	}
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if bytes.Contains(body, narMagic) {
-		t.Errorf("failed NAR leaked archive bytes to the client: %q", body)
+	_, err = io.Copy(io.Discard, resp.Body)
+	if err == nil && resp.StatusCode == http.StatusOK {
+		t.Error("truncated NAR delivered as a complete response")
 	}
 }
 
@@ -2300,7 +2278,7 @@ func TestNarOverRealConnection(t *testing.T) {
 
 			// Twice: the second GET is the warm-cache path in zstd mode, which
 			// exists at all only because the first one populated it.
-			for range 2 {
+			for i := range 2 {
 				req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL+tt.path, nil)
 				if err != nil {
 					t.Fatal(err)
@@ -2322,7 +2300,9 @@ func TestNarOverRealConnection(t *testing.T) {
 					t.Fatalf("expected 200, got %s", resp.Status)
 				}
 
-				if resp.ContentLength != int64(len(body)) {
+				// A cold zstd NAR may stream before its length is known.
+				streamed := i == 0 && tt.compression == compressZstd && resp.ContentLength == -1
+				if !streamed && resp.ContentLength != int64(len(body)) {
 					t.Errorf("Content-Length %d, body %d bytes", resp.ContentLength, len(body))
 				}
 
@@ -2640,6 +2620,10 @@ func narInfoURL(pi *store.PathInfo) string {
 	return "/" + filepath.Base(pi.StorePath)[:32] + ".narinfo"
 }
 
+func narURL(pi *store.PathInfo) string {
+	return "/nar/" + filepath.Base(pi.StorePath)[:32] + ".nar.zstd"
+}
+
 func TestNarInfoZstdOversizedFallback(t *testing.T) {
 	srv, infos := newZstdFixture(t, 2<<20, 1, true)
 	srv.zstdCacheLimit = zstdReservationChunk
@@ -2690,22 +2674,19 @@ func TestNarInfoZstdOversizedFallback(t *testing.T) {
 	sum := sha256.Sum256(body)
 	require.Equal(t, ni.FileHash, "sha256:"+nixbase32.EncodeToString(sum[:]))
 	require.Equal(t, ni.FileSize, uint64(len(body)))
-	code, headers, _ := fetch(http.MethodGet, "/"+ni.URL+".zstd")
-	require.Equal(t, http.StatusServiceUnavailable, code)
-	require.NotEmpty(t, headers.Get("Retry-After"))
-	assertEmpty()
 }
 
 func TestAdvertisedZstdURLSurvivesAdmissionPressure(t *testing.T) {
 	srv, infos := newZstdFixture(t, 2<<20, 2, false)
-	srv.zstdCacheLimit = zstdReservationChunk
+	srv.zstdCacheLimit = 4 << 20
 	h := srv.Handler()
 	w := getBytes(t, h, narInfoURL(infos[0]))
 	require.Equal(t, http.StatusOK, w.Code)
 	ni, err := narinfo.Parse(w.Body, filepath.Dir(infos[0].StorePath))
 	require.NoError(t, err)
 	require.Equal(t, compressZstd, ni.Compression)
-	require.Equal(t, 1, srv.SweepZstdCache(0))
+
+	seedZstdEntry(t, srv, infos[1].NarHash, srv.zstdCacheLimit, time.Now())
 	pinned, err := srv.acquireZstd(t.Context(), infos[1])
 	require.NoError(t, err)
 
@@ -2714,16 +2695,24 @@ func TestAdvertisedZstdURLSurvivesAdmissionPressure(t *testing.T) {
 	w = getBytes(t, h, "/"+ni.URL)
 	require.Equal(t, http.StatusServiceUnavailable, w.Code)
 	require.NotEmpty(t, w.Header().Get("Retry-After"))
-	w = getBytes(t, h, narInfoURL(infos[0]))
-	require.Equal(t, http.StatusOK, w.Code)
-	fallback, err := narinfo.Parse(w.Body, filepath.Dir(infos[0].StorePath))
-	require.NoError(t, err)
-	require.Equal(t, compressNone, fallback.Compression)
 	pinned.Close()
 
 	w = getBytes(t, h, "/"+ni.URL)
 	require.Equal(t, http.StatusOK, w.Code)
-	sum := sha256.Sum256(w.Body.Bytes())
-	require.Equal(t, ni.FileHash, "sha256:"+nixbase32.EncodeToString(sum[:]))
-	require.Equal(t, ni.FileSize, uint64(len(w.Body.Bytes())))
+	sum := sha256.Sum256(decodeZstd(t, w.Body.Bytes()))
+	require.Equal(t, infos[0].NarHash, "sha256:"+nixbase32.EncodeToString(sum[:]))
+}
+
+// A narinfo must not send a client into the compression queue.
+func TestNarInfoFallsBackWhenCompressionIsBusy(t *testing.T) {
+	srv, infos := newZstdFixture(t, 1<<10, 1, false)
+	srv.zstdCacheMu.Lock()
+	for i := range cap(srv.zstdSem) {
+		srv.zstdFlights[strconv.Itoa(i)] = &zstdFlight{}
+	}
+	srv.zstdCacheMu.Unlock()
+
+	w := getBytes(t, srv.Handler(), narInfoURL(infos[0]))
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Contains(t, w.Body.String(), "Compression: none\n")
 }

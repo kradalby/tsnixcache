@@ -266,8 +266,9 @@ cache counts towards the GC disk thresholds. Files being created or read still c
 cannot be evicted. Filesystem metadata uses additional space. Only compression
 work is concurrency-limited; NAR readers are not capped.
 
-When narinfo compression fails, the server advertises an uncompressed NAR. An
-explicit `.nar.zstd` request returns:
+When every compression slot is taken, or a NAR is larger than the whole budget,
+the narinfo advertises an uncompressed NAR. A `.nar.zstd` request that cannot
+start returns:
 
 | Condition                             | Response                     |
 | ------------------------------------- | ---------------------------- |
@@ -275,5 +276,6 @@ explicit `.nar.zstd` request returns:
 | Other compression or cache failure    | `500`                        |
 | zstd serving disabled                 | `404`                        |
 
-The server never sends an uncompressed body under zstd metadata. Two servers
+A compression that fails after the download started closes the connection. The
+server never sends an uncompressed body under zstd metadata. Two servers
 cannot share one compressed-cache directory.

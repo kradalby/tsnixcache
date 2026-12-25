@@ -653,10 +653,9 @@ func (srv *Server) handleHeadNarInfo(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/x-nix-narinfo")
 
 	// Content-Length must describe the body a GET of this URL would send. In zstd
-	// mode that is a different document — a .nar.zstd URL with the compressed
-	// FileHash and FileSize — and computing its length means compressing the NAR,
-	// which is the one thing a HEAD must not do. Omit the header there rather than
-	// advertise the uncompressed variant's length for it.
+	// mode that is a different document, a .nar.zstd URL whose FileHash and
+	// FileSize come and go with the compressed copy. Omit the header there rather
+	// than advertise the uncompressed variant's length for it.
 	if srv.serveCompression != compressionZstd {
 		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	}
@@ -676,9 +675,8 @@ func narSize(n int64) uint64 {
 }
 
 // buildNarInfo constructs a NarInfo from the store for the given hash part.
-// With compress false the NAR is never compressed: the returned narinfo
-// describes the uncompressed variant even in zstd mode. Only callers that will
-// actually hand the body to a client that may fetch the NAR should pass true.
+// It never compresses. With compress false the returned narinfo describes the
+// uncompressed variant even in zstd mode.
 func (srv *Server) buildNarInfo(ctx context.Context, hashPart string, compress bool) (*narinfo.NarInfo, error) {
 	pi, err := srv.store.PathInfo(ctx, hashPart)
 	if err != nil {
@@ -692,31 +690,26 @@ func (srv *Server) buildNarInfo(ctx context.Context, hashPart string, compress b
 		fileSize    uint64
 	)
 
-	if compress && srv.serveCompression == compressionZstd {
-		// Compress NAR to a temp file to get FileHash/FileSize.
-		_, compHash, compSize, cerr := srv.getOrCreateZstdCache(ctx, pi)
-		if cerr != nil {
-			slog.Warn("narinfo: zstd compress failed, falling back to none",
-				"path", pi.StorePath, "err", cerr)
+	compHash, compSize, compressed := srv.zstdInfo(pi.NarHash)
 
-			// Fall back to uncompressed.
-			// Use store hash in URL so serveNar can look up the path.
-			url = "nar/" + hashPart + ".nar"
-			compression = "none"
-			fileHash = pi.NarHash
-			fileSize = narSize(pi.NarSize)
-		} else {
-			url = "nar/" + hashPart + ".nar.zstd"
-			compression = compressionZstd
-			fileHash = "sha256:" + compHash
-			fileSize = compSize
-		}
-	} else {
+	switch {
+	case !compress || srv.serveCompression != compressionZstd,
+		!compressed && srv.zstdBusy(pi.NarHash, narSize(pi.NarSize)):
 		// Use store hash in URL so serveNar can look up the path.
 		url = "nar/" + hashPart + ".nar"
 		compression = "none"
 		fileHash = pi.NarHash
 		fileSize = narSize(pi.NarSize)
+	default:
+		url = "nar/" + hashPart + ".nar.zstd"
+		compression = compressionZstd
+
+		// Both are optional to nix. Without a copy they are unknown, and
+		// making one here would hold up every lookup for a whole compression.
+		if compressed {
+			fileHash = "sha256:" + compHash
+			fileSize = compSize
+		}
 	}
 
 	refs := make([]string, len(pi.References))
@@ -855,36 +848,51 @@ func abortNar(msg string, pi *store.PathInfo, err error) {
 }
 
 // serveZstdNar serves the NAR for pi compressed with zstd, from the shared cache
-// file. Compressing straight to the client instead would start faster, but it
-// built a fresh encoder per request — unbounded, on an unauthenticated path —
-// and left the cache cold, so every repeat GET paid for it again. Going through
-// the cache makes the first request pay once, under singleflight and the
-// compression budget, and every one after it a file copy.
+// file, following the file while it is still being written. An encoder per
+// request would be unbounded, on an unauthenticated path, and leave the cache
+// cold. Going through the cache compresses once, under singleflight and the
+// compression budget, and makes every later request a file copy.
 func (srv *Server) serveZstdNar(ctx context.Context, w http.ResponseWriter, pi *store.PathInfo) {
 	lease, err := srv.acquireZstd(ctx, pi)
 	if err != nil {
-		if errors.Is(err, errZstdBusy) || errors.Is(err, errZstdFull) {
-			w.Header().Set("Retry-After", "10")
-			http.Error(w, "server busy", http.StatusServiceUnavailable)
-
-			return
-		}
-
-		slog.Error("nar: zstd cache", "path", pi.StorePath, "err", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		zstdError(w, pi, err)
 
 		return
 	}
 	defer lease.Close()
 
-	w.Header().Set("Content-Length", strconv.FormatUint(lease.entry.size, 10))
+	// The length of a copy still being built is unknown.
+	if lease.entry != nil {
+		w.Header().Set("Content-Length", strconv.FormatUint(lease.entry.size, 10))
+	}
+
 	cw := &countWriter{w: &narDeadlineWriter{w: w, timeout: srv.narWriteTimeout}}
-	_, err = io.Copy(cw, lease.file)
+	err = lease.copyTo(ctx, cw, http.NewResponseController(w).Flush)
 	srv.narBytesServed.Add(float64(cw.n))
+
+	if err != nil && lease.flight != nil && cw.n == 0 {
+		zstdError(w, pi, err)
+
+		return
+	}
 
 	if err != nil {
 		abortNar("nar: serve zstd cached", pi, err)
 	}
+}
+
+// zstdError answers a request for a copy that cannot be made, before any of it
+// was sent.
+func zstdError(w http.ResponseWriter, pi *store.PathInfo, err error) {
+	if errors.Is(err, errZstdBusy) || errors.Is(err, errZstdFull) {
+		w.Header().Set("Retry-After", "10")
+		http.Error(w, "server busy", http.StatusServiceUnavailable)
+
+		return
+	}
+
+	slog.Error("nar: zstd cache", "path", pi.StorePath, "err", err)
+	http.Error(w, "internal error", http.StatusInternalServerError)
 }
 
 // countWriter counts bytes written. It takes an io.Writer because that is all it

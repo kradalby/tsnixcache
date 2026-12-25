@@ -180,6 +180,85 @@ func TestZstdCloseWaitsForLease(t *testing.T) {
 	require.FileExists(t, e.path)
 }
 
+// buildZstdCopy reads the whole copy for pi, so that it is finished.
+func buildZstdCopy(tb testing.TB, srv *Server, pi *store.PathInfo) *zstdEntry {
+	tb.Helper()
+
+	lease, err := srv.acquireZstd(tb.Context(), pi)
+	require.NoError(tb, err)
+
+	defer lease.Close()
+
+	require.NoError(tb, lease.copyTo(tb.Context(), io.Discard, func() error { return nil }))
+
+	srv.zstdCacheMu.Lock()
+	defer srv.zstdCacheMu.Unlock()
+
+	return srv.zstdCache[pi.NarHash]
+}
+
+// A cold download must start before the compression ends, and a build that
+// fails under it must break the response instead of ending it.
+func TestZstdReaderFollowsBuild(t *testing.T) {
+	const key = "cold"
+
+	for _, buildErr := range []error{nil, io.ErrShortWrite} {
+		srv := newZstdCacheServer(t)
+		file := filepath.Join(srv.zstdCacheDir, zstdPrefix+"1.tmp")
+		tmp, err := os.Create(file) // #nosec G304 -- private test directory.
+		require.NoError(t, err)
+
+		flight := &zstdFlight{started: make(chan struct{}), grew: make(chan struct{}), waiters: 1}
+
+		srv.zstdCacheMu.Lock()
+		srv.zstdFlights[key] = flight
+		srv.zstdCacheMu.Unlock()
+
+		w := &zstdWriter{srv: srv, entry: &zstdEntry{key: key, path: file}, file: tmp, flight: flight}
+		_, err = w.Write([]byte("first "))
+		require.NoError(t, err)
+
+		lease, err := srv.acquireZstd(t.Context(), &store.PathInfo{NarHash: key})
+		require.NoError(t, err)
+
+		pr, pw := io.Pipe()
+
+		var group errgroup.Group
+		group.Go(func() error {
+			return pw.CloseWithError(lease.copyTo(t.Context(), pw, func() error { return nil }))
+		})
+
+		head := make([]byte, len("first "))
+		_, err = io.ReadFull(pr, head)
+		require.NoError(t, err)
+		require.Equal(t, "first ", string(head))
+
+		_, err = w.Write([]byte("second"))
+		require.NoError(t, err)
+
+		tail := make([]byte, len("second"))
+		_, err = io.ReadFull(pr, tail)
+		require.NoError(t, err)
+		require.Equal(t, "second", string(tail))
+
+		srv.zstdCacheMu.Lock()
+		flight.finished, flight.err = true, buildErr
+
+		delete(srv.zstdFlights, key)
+		flight.signalLocked()
+		srv.leaveFlightLocked(flight)
+		srv.zstdCacheMu.Unlock()
+
+		rest, err := io.ReadAll(pr)
+		require.ErrorIs(t, err, buildErr)
+		require.Empty(t, rest)
+		require.NoError(t, group.Wait())
+		lease.Close()
+		require.NoError(t, tmp.Close())
+		require.ErrorIs(t, flight.file.Close(), os.ErrClosed, "the last reader closes the file")
+	}
+}
+
 func TestZstdCopiesSurviveRestart(t *testing.T) {
 	cfg := Config{SpoolDir: t.TempDir(), ServeCompression: compressionZstd, StoreDir: nixStoreDir}
 	dir := filepath.Join(cfg.SpoolDir, ZstdCacheSubdir)
@@ -192,12 +271,10 @@ func TestZstdCopiesSurviveRestart(t *testing.T) {
 		sum := sha256.Sum256([]byte(name))
 		pi := &store.PathInfo{NarHash: "sha256:" + nixbase32.EncodeToString(sum[:]), StorePath: path}
 
-		lease, err := srv.acquireZstd(t.Context(), pi)
-		require.NoError(t, err)
-		lease.Close()
-		require.NoError(t, os.Chtimes(lease.entry.path, used, used))
+		e := buildZstdCopy(t, srv, pi)
+		require.NoError(t, os.Chtimes(e.path, used, used))
 
-		return pi, lease.entry
+		return pi, e
 	}
 
 	first := newCache(t, cfg)
@@ -219,13 +296,14 @@ func TestZstdCopiesSurviveRestart(t *testing.T) {
 	// The source is gone, so only the old copy can answer.
 	require.NoError(t, os.Remove(recent.StorePath))
 
-	path, fileHash, size, err := second.getOrCreateZstdCache(t.Context(), recent)
+	lease, err := second.acquireZstd(t.Context(), recent)
 	require.NoError(t, err)
-	require.Equal(t, recentCopy.path, path)
-	require.Equal(t, recentCopy.fileHash, fileHash)
-	require.Equal(t, recentCopy.size, size)
+	lease.Close()
+	require.Equal(t, recentCopy.path, lease.entry.path)
+	require.Equal(t, recentCopy.fileHash, lease.entry.fileHash)
+	require.Equal(t, recentCopy.size, lease.entry.size)
 
-	info, err := os.Stat(path)
+	info, err := os.Stat(recentCopy.path)
 	require.NoError(t, err)
 	require.False(t, info.ModTime().Before(now), "a read must refresh the last use")
 
@@ -252,12 +330,9 @@ func TestZstdDamagedCopyIsRebuilt(t *testing.T) {
 	pi := zstdTestPath(t, "damaged")
 
 	first := newCache(t, cfg)
-	lease, err := first.acquireZstd(t.Context(), pi)
-	require.NoError(t, err)
-	lease.Close()
+	old := buildZstdCopy(t, first, pi)
 	require.NoError(t, first.Close())
 
-	old := lease.entry
 	good, err := os.ReadFile(old.path)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(old.path, make([]byte, old.size), 0o600))
@@ -274,8 +349,10 @@ func TestZstdDamagedCopyIsRebuilt(t *testing.T) {
 			}
 			defer lease.Close()
 
-			got, err := io.ReadAll(lease.file)
-			assert.Equal(t, good, got)
+			var got bytes.Buffer
+
+			err = lease.copyTo(t.Context(), &got, func() error { return nil })
+			assert.Equal(t, good, got.Bytes())
 
 			return err
 		})
@@ -292,21 +369,13 @@ func TestZstdLateCleanupKeepsReplacement(t *testing.T) {
 	srv := newZstdCacheServer(t)
 	pi := zstdTestPath(t, "replaced")
 
-	build := func() *zstdEntry {
-		lease, err := srv.acquireZstd(t.Context(), pi)
-		require.NoError(t, err)
-		lease.Close()
-
-		return lease.entry
-	}
-
-	old := build()
+	old := buildZstdCopy(t, srv, pi)
 
 	srv.zstdCacheMu.Lock()
 	srv.retireZstdLocked(old)
 	srv.zstdCacheMu.Unlock()
 
-	replacement := build()
+	replacement := buildZstdCopy(t, srv, pi)
 
 	require.True(t, srv.deleteZstd(old))
 	require.NoFileExists(t, old.path)
@@ -318,14 +387,12 @@ func TestZstdCopiesRemovedWhenNotServed(t *testing.T) {
 	cfg := Config{SpoolDir: t.TempDir(), ServeCompression: compressionZstd, StoreDir: nixStoreDir}
 
 	first := newCache(t, cfg)
-	lease, err := first.acquireZstd(t.Context(), zstdTestPath(t, "unused"))
-	require.NoError(t, err)
-	lease.Close()
+	unused := buildZstdCopy(t, first, zstdTestPath(t, "unused"))
 	require.NoError(t, first.Close())
 
 	cfg.ServeCompression = compressNone
 	_ = newCache(t, cfg)
-	require.NoFileExists(t, lease.entry.path)
+	require.NoFileExists(t, unused.path)
 }
 
 func TestParseZstdName(t *testing.T) {
@@ -471,6 +538,7 @@ func TestZstdCancelledWaiterDoesNotCancelSharedBuild(t *testing.T) {
 		return nil
 	})
 
+	// The build itself counts as one.
 	waiters := func(want int) {
 		require.EventuallyWithT(t, func(c *assert.CollectT) {
 			srv.zstdCacheMu.Lock()
@@ -480,7 +548,7 @@ func TestZstdCancelledWaiterDoesNotCancelSharedBuild(t *testing.T) {
 			require.Equal(c, want, srv.zstdFlights[pi.NarHash].waiters)
 		}, time.Second, time.Millisecond)
 	}
-	waiters(1)
+	waiters(2)
 	group.Go(func() error {
 		lease, err := srv.acquireZstd(t.Context(), pi)
 		if err != nil {
@@ -488,14 +556,12 @@ func TestZstdCancelledWaiterDoesNotCancelSharedBuild(t *testing.T) {
 		}
 		defer lease.Close()
 
-		_, err = io.Copy(io.Discard, lease.file)
-
-		return err
+		return lease.copyTo(t.Context(), io.Discard, func() error { return nil })
 	})
-	waiters(2)
+	waiters(3)
 	cancel()
 	require.ErrorIs(t, <-cancelled, context.Canceled)
-	waiters(1)
+	waiters(2)
 	<-srv.zstdSem
 	require.NoError(t, group.Wait())
 	require.Len(t, srv.zstdCache, 1)
@@ -721,8 +787,15 @@ func TestZstdOversizedBuildReleasesPartialFiles(t *testing.T) {
 	_, err := rand.Read(payload)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(path, payload, 0o600))
-	_, err = srv.acquireZstd(t.Context(), &store.PathInfo{NarHash: "oversized", StorePath: path})
+
+	lease, err := srv.acquireZstd(t.Context(), &store.PathInfo{NarHash: "oversized", StorePath: path})
+	if err == nil {
+		err = lease.copyTo(t.Context(), io.Discard, func() error { return nil })
+		lease.Close()
+	}
+
 	require.ErrorIs(t, err, errZstdFull)
+	require.NoError(t, srv.zstdGroup.Wait())
 	require.Zero(t, srv.zstdCacheBytes)
 	files, err := readCacheFiles(srv.zstdCacheDir)
 	require.NoError(t, err)
