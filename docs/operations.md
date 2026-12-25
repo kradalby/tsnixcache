@@ -254,10 +254,10 @@ The server checks the spool every 10 minutes:
 
 - unpaired NAR uploads become eligible for removal after 24 hours without a
   write;
-- unused compressed NARs become eligible after one hour;
+- unused compressed NARs become eligible after 30 days without a read;
 - startup removes abandoned uploads and compressed NARs.
 
-The compressed cache has a 4 GiB file-data budget and evicts the least recently
+The compressed cache has a 50 GiB file-data budget and evicts the least recently
 used files. Files being created or read still count against the budget and
 cannot be evicted. Filesystem metadata uses additional space. Only compression
 work is concurrency-limited; NAR readers are not capped.
