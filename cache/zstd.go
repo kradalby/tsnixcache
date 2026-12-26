@@ -6,6 +6,7 @@ package cache
 import (
 	"container/list"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -40,6 +41,7 @@ const (
 var (
 	errZstdFull    = errors.New("cache: compressed cache budget exhausted")
 	errCacheClosed = errors.New("cache: server closed")
+	errZstdDamaged = errors.New("cache: compressed copy does not match its hash")
 )
 
 type zstdEntry struct {
@@ -48,6 +50,9 @@ type zstdEntry struct {
 	pins                int
 	lastUsed            time.Time
 	lru                 *list.Element
+
+	// check verifies the file once. Set only on copies from a previous process.
+	check func() error
 }
 
 type zstdFlight struct {
@@ -77,8 +82,13 @@ func (l *zstdLease) Close() {
 		}
 
 		l.srv.zstdCacheMu.Lock()
-		l.srv.unpinZstdLocked(l.entry)
+		gone := l.srv.unpinZstdLocked(l.entry)
 		l.srv.zstdCacheMu.Unlock()
+
+		if gone {
+			l.srv.deleteZstd(l.entry)
+		}
+
 		l.srv.zstdLeases.Done()
 	})
 }
@@ -116,9 +126,10 @@ func (srv *Server) initZstdCache() error {
 }
 
 // zstdName is the filename of a finished copy. It holds all a restart needs to
-// serve the copy again without reading it.
+// offer the copy again without reading it. The random part keeps the late
+// deletion of an old copy away from its replacement.
 func (e *zstdEntry) zstdName() string {
-	return fmt.Sprintf("%s%s-%s-%d%s", zstdPrefix, e.key, e.fileHash, e.size, zstdSuffix)
+	return fmt.Sprintf("%s%s-%s-%d-%s%s", zstdPrefix, e.key, e.fileHash, e.size, rand.Text(), zstdSuffix)
 }
 
 // parseZstdName reverses zstdName. It rejects builds that never finished.
@@ -127,7 +138,7 @@ func parseZstdName(name string) (*zstdEntry, bool) {
 	rest, finished := strings.CutSuffix(rest, zstdSuffix)
 
 	parts := strings.Split(rest, "-")
-	if !isCopy || !finished || len(parts) != 3 {
+	if !isCopy || !finished || len(parts) != 4 {
 		return nil, false
 	}
 
@@ -152,7 +163,7 @@ func parseZstdName(name string) (*zstdEntry, bool) {
 }
 
 // loadZstdCache takes over the copies a previous process finished and removes
-// the rest.
+// the rest, or all of them when this one does not serve zstd.
 func (srv *Server) loadZstdCache() error {
 	files, err := os.ReadDir(srv.zstdCacheDir)
 	if err != nil {
@@ -177,7 +188,9 @@ func (srv *Server) loadZstdCache() error {
 			return err
 		}
 
-		if !ok || srv.zstdCache[e.key] != nil || uint64(info.Size()) != e.size { // #nosec G115 -- file sizes are nonnegative.
+		keep := ok && srv.serveCompression == compressionZstd &&
+			srv.zstdCache[e.key] == nil && uint64(info.Size()) == e.size // #nosec G115 -- file sizes are nonnegative.
+		if !keep {
 			err = os.Remove(path)
 			if err != nil {
 				return err
@@ -187,6 +200,7 @@ func (srv *Server) loadZstdCache() error {
 		}
 
 		e.path, e.lastUsed = path, info.ModTime()
+		e.check = sync.OnceValue(func() error { return checkZstd(e) })
 		srv.zstdCache[e.key] = e
 		srv.zstdCacheBytes += e.charged
 		loaded = append(loaded, e)
@@ -238,12 +252,22 @@ func (srv *Server) pinZstdLocked(e *zstdEntry) *zstdLease {
 	return &zstdLease{srv: srv, entry: e}
 }
 
-func (srv *Server) unpinZstdLocked(e *zstdEntry) {
+// unpinZstdLocked reports whether the caller must delete e: it was discarded, and
+// this was its last reader.
+func (srv *Server) unpinZstdLocked(e *zstdEntry) bool {
 	e.pins--
-	if e.pins == 0 {
-		e.lastUsed = time.Now()
-		e.lru = srv.zstdLRU.PushBack(e)
+	if e.pins > 0 {
+		return false
 	}
+
+	if srv.zstdCache[e.key] != e {
+		return true
+	}
+
+	e.lastUsed = time.Now()
+	e.lru = srv.zstdLRU.PushBack(e)
+
+	return false
 }
 
 func (srv *Server) acquireZstd(ctx context.Context, pi *store.PathInfo) (*zstdLease, error) {
@@ -253,20 +277,26 @@ func (srv *Server) acquireZstd(ctx context.Context, pi *store.PathInfo) (*zstdLe
 			return nil, err
 		}
 
-		f, err := os.Open(lease.entry.path) // #nosec G304 G703 -- cache-owned temporary filename.
+		if lease.entry.check != nil {
+			err = lease.entry.check()
+		}
+
 		if err == nil {
-			lease.file = f
+			lease.file, err = os.Open(lease.entry.path) // #nosec G304 G703 -- cache-owned filename.
+			if err == nil {
+				return lease, nil
+			}
 
-			return lease, nil
+			if !errors.Is(err, os.ErrNotExist) {
+				lease.Close()
+
+				return nil, err
+			}
 		}
 
+		slog.Warn("zstd cache: discard unusable copy", "path", lease.entry.path, "err", err)
+		srv.discardZstd(lease.entry)
 		lease.Close()
-
-		if !errors.Is(err, os.ErrNotExist) {
-			return nil, err
-		}
-
-		srv.removeMissingZstd(lease.entry)
 	}
 
 	return nil, errZstdBusy
@@ -321,7 +351,6 @@ func (srv *Server) zstdLease(ctx context.Context, pi *store.PathInfo) (*zstdLeas
 	}
 
 	srv.zstdCacheMu.Lock()
-	defer srv.zstdCacheMu.Unlock()
 
 	err = ctx.Err()
 	if err == nil {
@@ -337,13 +366,18 @@ func (srv *Server) zstdLease(ctx context.Context, pi *store.PathInfo) (*zstdLeas
 		lease = srv.pinZstdLocked(flight.entry)
 	}
 
+	gone := false
+
 	flight.waiters--
 	if flight.waiters == 0 && flight.finished {
-		if flight.entry != nil {
-			srv.unpinZstdLocked(flight.entry)
-		}
+		gone = flight.entry != nil && srv.unpinZstdLocked(flight.entry)
 
 		delete(srv.zstdFlights, pi.NarHash)
+	}
+	srv.zstdCacheMu.Unlock()
+
+	if gone {
+		srv.deleteZstd(flight.entry)
 	}
 
 	return lease, err
@@ -473,7 +507,7 @@ func (srv *Server) retireZstdLocked(e *zstdEntry) {
 }
 
 func (srv *Server) deleteZstd(e *zstdEntry) bool {
-	err := os.Remove(e.path)
+	err := os.Remove(e.path) // #nosec G703 -- cache-owned filename.
 
 	srv.zstdCacheMu.Lock()
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -492,17 +526,36 @@ func (srv *Server) deleteZstd(e *zstdEntry) bool {
 	return true
 }
 
-func (srv *Server) removeMissingZstd(e *zstdEntry) {
+// discardZstd takes a pinned copy out of use, so that the next request builds a
+// new one. The last reader to leave deletes the file.
+func (srv *Server) discardZstd(e *zstdEntry) {
 	srv.zstdCacheMu.Lock()
-	if e.pins != 0 || srv.zstdCache[e.key] != e {
-		srv.zstdCacheMu.Unlock()
+	defer srv.zstdCacheMu.Unlock()
 
-		return
+	if srv.zstdCache[e.key] == e {
+		srv.retireZstdLocked(e)
+	}
+}
+
+func checkZstd(e *zstdEntry) error {
+	f, err := os.Open(e.path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	hasher := sha256.New()
+
+	_, err = io.Copy(hasher, f)
+	if err != nil {
+		return err
 	}
 
-	srv.retireZstdLocked(e)
-	srv.zstdCacheMu.Unlock()
-	srv.deleteZstd(e)
+	if nixbase32.EncodeToString(hasher.Sum(nil)) != e.fileHash {
+		return errZstdDamaged
+	}
+
+	return nil
 }
 
 // SweepZstdCache reclaims idle, unpinned files and retries failed cleanup once.

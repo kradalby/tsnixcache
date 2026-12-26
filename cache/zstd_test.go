@@ -234,6 +234,123 @@ func TestZstdCopiesSurviveRestart(t *testing.T) {
 	require.FileExists(t, recentCopy.path)
 }
 
+// zstdTestPath writes a store path and describes it.
+func zstdTestPath(t *testing.T, content string) *store.PathInfo {
+	t.Helper()
+
+	path := filepath.Join(t.TempDir(), "path")
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+
+	sum := sha256.Sum256([]byte(content))
+
+	return &store.PathInfo{NarHash: "sha256:" + nixbase32.EncodeToString(sum[:]), StorePath: path}
+}
+
+// Damage that keeps the length must be found and repaired, not served.
+func TestZstdDamagedCopyIsRebuilt(t *testing.T) {
+	cfg := Config{SpoolDir: t.TempDir(), ServeCompression: compressionZstd, StoreDir: nixStoreDir}
+	pi := zstdTestPath(t, "damaged")
+
+	first := newCache(t, cfg)
+	lease, err := first.acquireZstd(t.Context(), pi)
+	require.NoError(t, err)
+	lease.Close()
+	require.NoError(t, first.Close())
+
+	old := lease.entry
+	good, err := os.ReadFile(old.path)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(old.path, make([]byte, old.size), 0o600))
+
+	second := newCache(t, cfg)
+
+	// Several readers can meet the damage at once.
+	var group errgroup.Group
+	for range 4 {
+		group.Go(func() error {
+			lease, err := second.acquireZstd(t.Context(), pi)
+			if err != nil {
+				return err
+			}
+			defer lease.Close()
+
+			got, err := io.ReadAll(lease.file)
+			assert.Equal(t, good, got)
+
+			return err
+		})
+	}
+
+	require.NoError(t, group.Wait())
+	require.NoFileExists(t, old.path)
+	require.Equal(t, old.charged, second.zstdCacheBytes)
+}
+
+// Cleanup deletes files outside the lock, so the same NAR can be compressed
+// again before the old file is gone.
+func TestZstdLateCleanupKeepsReplacement(t *testing.T) {
+	srv := newZstdCacheServer(t)
+	pi := zstdTestPath(t, "replaced")
+
+	build := func() *zstdEntry {
+		lease, err := srv.acquireZstd(t.Context(), pi)
+		require.NoError(t, err)
+		lease.Close()
+
+		return lease.entry
+	}
+
+	old := build()
+
+	srv.zstdCacheMu.Lock()
+	srv.retireZstdLocked(old)
+	srv.zstdCacheMu.Unlock()
+
+	replacement := build()
+
+	require.True(t, srv.deleteZstd(old))
+	require.NoFileExists(t, old.path)
+	require.FileExists(t, replacement.path)
+	require.Equal(t, replacement.charged, srv.zstdCacheBytes)
+}
+
+func TestZstdCopiesRemovedWhenNotServed(t *testing.T) {
+	cfg := Config{SpoolDir: t.TempDir(), ServeCompression: compressionZstd, StoreDir: nixStoreDir}
+
+	first := newCache(t, cfg)
+	lease, err := first.acquireZstd(t.Context(), zstdTestPath(t, "unused"))
+	require.NoError(t, err)
+	lease.Close()
+	require.NoError(t, first.Close())
+
+	cfg.ServeCompression = compressNone
+	_ = newCache(t, cfg)
+	require.NoFileExists(t, lease.entry.path)
+}
+
+func TestParseZstdName(t *testing.T) {
+	sum := sha256.Sum256(nil)
+	hash := nixbase32.EncodeToString(sum[:])
+	want := &zstdEntry{key: "sha256:" + hash, fileHash: hash, size: 42}
+	got, ok := parseZstdName(want.zstdName())
+	require.True(t, ok)
+	require.Equal(t, want.key, got.key)
+	require.Equal(t, want.fileHash, got.fileHash)
+	require.Equal(t, want.size, got.size)
+
+	for _, name := range []string{
+		"tsnixcache-zstd-123.tmp",
+		"tsnixcache-zstd-sha256:" + hash + "-" + hash + "-42.nar.zstd",
+		"tsnixcache-zstd-sha256:" + hash + "-" + hash + "-x-A.nar.zstd",
+		"tsnixcache-zstd-sha512:" + hash + "-" + hash + "-42-A.nar.zstd",
+		"tsnixcache-zstd-sha256:short-" + hash + "-42-A.nar.zstd",
+		"tsnixcache-zstd-sha256:" + hash + "-short-42-A.nar.zstd",
+	} {
+		_, ok := parseZstdName(name)
+		require.False(t, ok, name)
+	}
+}
+
 // deadlineRecorder is a ResponseWriter that records how many bytes arrive
 // between deadline renewals.
 type deadlineRecorder struct {

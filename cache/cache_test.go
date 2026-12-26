@@ -1194,8 +1194,8 @@ func TestZstdCacheFilesLandInSpoolSubdir(t *testing.T) {
 	}
 }
 
-// TestZstdCacheStartupWipesOrphans confirms a stale cache file from a prior
-// process is removed when a new Server is constructed.
+// TestZstdCacheStartupWipesOrphans confirms a cache file whose name does not
+// describe a finished copy is removed when a new Server is constructed.
 func TestZstdCacheStartupWipesOrphans(t *testing.T) {
 	spoolDir := t.TempDir()
 
