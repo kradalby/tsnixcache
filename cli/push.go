@@ -268,7 +268,7 @@ func runPushWithBars(ctx context.Context, targetURL string, paths []string, opts
 	return report(ctx, sum, err)
 }
 
-// logPath logs one path's transfer stats (failed, already-present, or uploaded).
+// logPath logs one path's transfer stats (failed, skipped, or uploaded).
 func logPath(s upload.Stats) {
 	switch {
 	case s.Err != nil:
@@ -276,7 +276,7 @@ func logPath(s upload.Stats) {
 
 		return
 	case s.Skipped:
-		slog.Info("push: present", "path", s.Path, "size", humanise.Bytes(s.NarSize))
+		slog.Info("push: skipped", "path", s.Path, "size", humanise.Bytes(s.NarSize))
 
 		return
 	}

@@ -40,7 +40,7 @@ import (
 	"github.com/kradalby/tsnixcache/nixcompress"
 )
 
-// errBadStatus is returned when the server answers a PUT with a non-200 status.
+// errBadStatus is returned when the server answers with an unexpected status.
 var errBadStatus = errors.New("unexpected status")
 
 // errPathGone marks a root that is no longer in the store, so nix cannot resolve
@@ -76,7 +76,7 @@ type Stats struct {
 	Duration  time.Duration // wall time of this path's transfer
 	AvgBps    float64       // WireBytes / Duration, bytes per second
 	PeakBps   float64       // peak sampled throughput, bytes per second
-	Skipped   bool          // already present on the server
+	Skipped   bool          // on the server, or only needed by our copy of a path that is
 	Err       error         // non-nil if this path failed (upload error or a failed dependency)
 }
 
@@ -130,7 +130,9 @@ func Closure(ctx context.Context, targetURL string, roots []string, opts Options
 		}
 	}
 
-	skip := u.skippable(ctx, buildGraph(metas), roots)
+	// Those gone from the store have nothing to ask for.
+	live := slices.DeleteFunc(slices.Clone(roots), func(r string) bool { return slices.Contains(gone, r) })
+	skip := u.skippable(ctx, buildGraph(metas), live)
 
 	var needed []pathMeta
 
@@ -204,15 +206,19 @@ const maxErrBody = 4 << 10
 // connection pool and leave the discarded pool's connections (and their
 // goroutines) alive until IdleConnTimeout.
 var httpClient = sync.OnceValue(func() *http.Client {
-	tr, ok := http.DefaultTransport.(*http.Transport)
-	if !ok {
-		return &http.Client{}
+	client := &http.Client{
+		// A proxy that sends a missing path to a login page would make it look
+		// present, and a redirected PUT becomes a GET.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 
-	tr = tr.Clone()
-	tr.MaxIdleConnsPerHost = maxIdleConnsPerHost
+	if tr, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr = tr.Clone()
+		tr.MaxIdleConnsPerHost = maxIdleConnsPerHost
+		client.Transport = tr
+	}
 
-	return &http.Client{Transport: tr}
+	return client
 })
 
 type uploader struct {
@@ -502,21 +508,23 @@ func (u *uploader) run(ctx context.Context, metas []pathMeta) []Stats {
 	return stats
 }
 
-// walkTimeout bounds each HEAD of the walk, because no upload starts before the
-// walk ends. The one before an upload gets the longer stall timeout.
+// walkTimeout bounds the whole walk, because no upload starts before it ends.
 const walkTimeout = 10 * time.Second
 
 // skippable returns the paths that need no upload. It asks for the roots and for
-// what each missing path refers to. Anything else is only referred to by paths
-// the server has, and the server is a Nix store: it has what its own copies need.
+// what each missing path refers to. Anything else is only needed by our copies of
+// paths the server has, and the server is a Nix store: it has what its own need.
 //
 // That says nothing about our copies. The same path built twice can refer to
 // different paths, so a hit never answers for a path that a root or a missing
 // path needs.
 //
-// The first failure ends the walk, since against a dead server each one costs a
-// timeout. What is not settled by then is asked for again before its upload.
+// The first failure ends the walk, and so does walkTimeout. What is not settled by
+// then is asked for again before its upload.
 func (u *uploader) skippable(ctx context.Context, g *graph, roots []string) map[string]bool {
+	ctx, cancel := context.WithTimeout(ctx, walkTimeout)
+	defer cancel()
+
 	skip := make(map[string]bool)
 	asked := make(map[string]bool)
 
@@ -530,14 +538,15 @@ func (u *uploader) skippable(ctx context.Context, g *graph, roots []string) map[
 	}
 
 	for _, root := range roots {
-		// nix also resolves symlinks. Which path this one became is not known here.
-		if _, ok := g.byPath[root]; !ok {
-			for p := range g.byPath {
-				ask(p)
-			}
+		if p, ok := g.resolve(root); ok {
+			ask(p)
+
+			continue
 		}
 
-		ask(root)
+		for p := range g.byPath {
+			ask(p)
+		}
 	}
 
 	for len(level) > 0 {
@@ -572,6 +581,41 @@ func (u *uploader) skippable(ctx context.Context, g *graph, roots []string) map[
 	return skip
 }
 
+// resolve returns the closure member that nix takes root for: the first store path
+// on the way through its symlinks, also when root points inside one.
+func (g *graph) resolve(root string) (string, bool) {
+	if _, ok := g.byPath[root]; ok {
+		return root, true
+	}
+
+	p, err := filepath.Abs(root)
+	if err != nil {
+		return "", false
+	}
+
+	// The same limit as Linux has, against loops.
+	for range 40 {
+		for dir := p; dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
+			if _, ok := g.byPath[dir]; ok {
+				return dir, true
+			}
+		}
+
+		target, err := os.Readlink(p)
+		if err != nil {
+			return "", false
+		}
+
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(p), target)
+		}
+
+		p = filepath.Clean(target)
+	}
+
+	return "", false
+}
+
 // headAll asks for all paths at once and stops at the first failure.
 func (u *uploader) headAll(ctx context.Context, paths []string) ([]bool, error) {
 	found := make([]bool, len(paths))
@@ -581,9 +625,6 @@ func (u *uploader) headAll(ctx context.Context, paths []string) ([]bool, error) 
 
 	for i, p := range paths {
 		heads.Go(func() error {
-			ctx, cancel := context.WithTimeout(ctx, walkTimeout)
-			defer cancel()
-
 			var err error
 
 			found[i], err = u.headNarInfo(ctx, hashPartOf(p))

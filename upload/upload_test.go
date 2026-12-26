@@ -4,6 +4,7 @@
 package upload
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -879,14 +880,12 @@ func fakeClosure(t *testing.T, metas []pathMeta) {
 	blob, err := json.Marshal(metas)
 	require.NoError(t, err)
 
-	cat, err := exec.LookPath("cat")
-	require.NoError(t, err)
-
 	dir := t.TempDir()
 	closure := filepath.Join(dir, "closure.json")
 	require.NoError(t, os.WriteFile(closure, blob, 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "nix"),
-		[]byte("#!/bin/sh\nexec "+cat+" "+closure+"\n"), 0o700)) // #nosec G306 -- must be executable
+		[]byte("#!/bin/sh\nexec cat \"$FAKE_CLOSURE\"\n"), 0o700)) // #nosec G306 -- must be executable
+	t.Setenv("FAKE_CLOSURE", closure)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
@@ -927,7 +926,15 @@ func TestClosureAsksOnlyWhatItNeeds(t *testing.T) {
 			name: "missing path needs what is below a hit", roots: []string{top, top2}, has: []string{top, libc},
 			heads: []string{top, top2, top2, lib, lib, libc}, uploaded: []string{top2, lib},
 		},
-		{name: "root is a symlink", roots: []string{"result"}, has: all, heads: all},
+		{name: "root is a symlink", roots: []string{"result"}, has: all, heads: []string{top}},
+		{
+			name: "missing root is a symlink", roots: []string{"result"}, has: []string{mid, lib},
+			heads: []string{top, top, mid, lib}, uploaded: []string{top},
+		},
+		{
+			name: "root is unknown", roots: []string{"elsewhere"}, has: []string{top, top2, lib, libc, low},
+			heads: append([]string{mid}, all...), uploaded: []string{mid},
+		},
 		{
 			name: "server fails", roots: []string{top}, status: http.StatusServiceUnavailable,
 			heads: append([]string{top}, all...), uploaded: all,
@@ -951,6 +958,8 @@ func TestClosureAsksOnlyWhatItNeeds(t *testing.T) {
 			}
 
 			fakeClosure(t, metas)
+			require.NoError(t, os.Symlink(top, full("link")))
+			require.NoError(t, os.Symlink(full("link"), full("result")))
 
 			roots := make([]string, 0, len(tt.roots))
 			for _, name := range tt.roots {
@@ -996,6 +1005,62 @@ func TestClosureAsksOnlyWhatItNeeds(t *testing.T) {
 			require.Equal(t, map[string]int{top: 1, top2: 1, mid: 1, lib: 1, libc: 1, low: 1}, reported)
 		})
 	}
+}
+
+// Only what was answered before the failure may be skipped.
+func TestSkippableKeepsAnswersBeforeFailure(t *testing.T) {
+	metas := []pathMeta{{Path: "a"}, {Path: "b", References: []string{"dep"}}, {Path: "c"}, {Path: "dep"}}
+	u := newUploader("http://cache", Options{Jobs: 1})
+	u.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		status := map[string]int{"/a.narinfo": http.StatusOK, "/b.narinfo": http.StatusNotFound}[r.URL.Path]
+
+		return &http.Response{StatusCode: cmp.Or(status, http.StatusServiceUnavailable), Body: http.NoBody}, nil
+	})}
+
+	require.Equal(t, map[string]bool{"a": true}, u.skippable(t.Context(), buildGraph(metas), []string{"a", "b", "c"}))
+}
+
+// A drain has little time, so slow answers must not use it up.
+func TestSkippableIsBounded(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		metas := make([]pathMeta, 0, 10)
+		for i := range 10 {
+			metas = append(metas, pathMeta{Path: fmt.Sprintf("p%d", i), References: []string{fmt.Sprintf("p%d", i+1)}})
+		}
+
+		u := newUploader("http://cache", Options{})
+		u.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			select {
+			case <-time.After(walkTimeout * 2 / 3):
+				return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody}, nil
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			}
+		})}
+
+		start := time.Now()
+
+		require.Empty(t, u.skippable(t.Context(), buildGraph(metas), []string{"p0"}))
+		require.Equal(t, walkTimeout, time.Since(start))
+	})
+}
+
+func TestRedirectIsNotPresence(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "missing")
+	require.NoError(t, os.WriteFile(path, nil, 0o600))
+	fakeClosure(t, []pathMeta{{Path: path, NarHash: testNarHash}})
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/login" {
+			_, _ = io.Copy(io.Discard, r.Body)
+			http.Redirect(w, r, "/login", http.StatusFound)
+		}
+	}))
+	defer server.Close()
+
+	_, sum, err := Closure(t.Context(), server.URL, []string{path}, Options{Attempts: 1})
+	require.ErrorIs(t, err, errPathsFailed)
+	require.Equal(t, []string{path}, sum.Failed)
 }
 
 func TestRunConcurrencyAndCancellation(t *testing.T) {
