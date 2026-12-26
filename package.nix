@@ -26,7 +26,8 @@ buildGoModule (finalAttrs: {
   vendorHash = (lib.importJSON ./flakehashes.json).vendor.sri;
   # TODO(gvisor-patches): tsnet's TCP crawls after a burst loss and under packet
   # reordering (tailscale/tailscale#21946, google/gvisor#14092), and no release
-  # has the fixes. Plain `go build` does not get them. --forward fails the build
+  # has the fixes. Plain `go build` does not get them, and 15432 and most of 16081
+  # only act with TS_NETSTACK_ENABLE_RACK=true. --forward fails the build
   # when upstream already has a patch, so a stale one cannot linger.
   postConfigure = ''
     chmod -R u+w vendor/gvisor.dev/gvisor/pkg/tcpip/transport/tcp

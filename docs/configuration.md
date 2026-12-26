@@ -236,6 +236,16 @@ as `tailscaled` does, and offers it only when control asks for a login. So a key
 that has since expired or been used does not keep the node out, and a key with
 other tags does not retag it.
 
+Tailscale turns off RACK, TCP's time-based loss detection. Without it, downloads
+over `tsnet` can crawl on paths that lose or reorder packets. The Nix package
+patches gVisor so that RACK recovers well. Turn it on with:
+
+```nix
+systemd.services.tsnixcache.environment.TS_NETSTACK_ENABLE_RACK = "true";
+```
+
+A plain `go build` has no patches. Leave RACK off there.
+
 See [Garbage collection](operations.md#garbage-collection) before adding rules.
 
 ### Client
