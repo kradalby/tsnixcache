@@ -258,7 +258,9 @@ The server checks the spool every 10 minutes:
 - startup removes abandoned uploads and compressed NARs.
 
 The compressed cache has a 50 GiB file-data budget and evicts the least recently
-used files. Files being created or read still count against the budget and
+used files. It never grows beyond the space still free on the spool filesystem,
+so a small spool holds less. On a filesystem shared with the Nix store, the
+cache counts towards the GC disk thresholds. Files being created or read still count against the budget and
 cannot be evicted. Filesystem metadata uses additional space. Only compression
 work is concurrency-limited; NAR readers are not capped.
 

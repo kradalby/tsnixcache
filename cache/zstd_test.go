@@ -82,6 +82,25 @@ func TestZstdOversizedReservation(t *testing.T) {
 	require.Zero(t, srv.zstdCacheBytes)
 }
 
+// A spool smaller than the budget must keep room for uploads.
+func TestZstdLeavesDiskFree(t *testing.T) {
+	srv := newZstdCacheServer(t)
+	srv.zstdAvail = func() uint64 { return 2500 }
+
+	old := seedZstdEntry(t, srv, "old", 1000, time.Now().Add(-time.Hour))
+	fresh := seedZstdEntry(t, srv, "fresh", 1000, time.Now())
+
+	require.NoError(t, srv.reserveZstd(&zstdEntry{}, 1000))
+	require.NoFileExists(t, old.path)
+	require.FileExists(t, fresh.path)
+	require.EqualValues(t, 2000, srv.zstdCacheBytes)
+
+	srv.zstdAvail = func() uint64 { return 0 }
+
+	require.ErrorIs(t, srv.reserveZstd(&zstdEntry{}, 1), errZstdFull)
+	require.NoFileExists(t, fresh.path)
+}
+
 func TestZstdSweepAccounting(t *testing.T) {
 	srv := newZstdCacheServer(t)
 	seedZstdEntry(t, srv, "old", 1000, time.Now().Add(-time.Hour))

@@ -218,7 +218,7 @@ in
     spoolDir = lib.mkOption {
       type = lib.types.str;
       default = "/var/cache/tsnixcache/spool";
-      description = "Directory for spooling incoming NARs before import.";
+      description = "Directory for incoming NARs before import, and for up to 50 GiB of compressed NARs.";
     };
 
     maxNarSize = lib.mkOption {

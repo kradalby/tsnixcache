@@ -170,6 +170,7 @@ type Server struct {
 	zstdCache       map[string]*zstdEntry
 	zstdCacheBytes  uint64
 	zstdCacheLimit  uint64
+	zstdAvail       func() uint64 // Free bytes on the spool filesystem.
 	zstdLRU         list.List
 	zstdFailed      map[string]*zstdEntry
 	zstdFlights     map[string]*zstdFlight
@@ -233,6 +234,8 @@ func New(cfg Config) (*Server, error) {
 	if srv.maxNarSize == 0 {
 		srv.maxNarSize = maxNarBytes
 	}
+
+	srv.zstdAvail = func() uint64 { return availBytes(srv.zstdCacheDir) }
 
 	err := srv.initZstdCache()
 	if err != nil {
