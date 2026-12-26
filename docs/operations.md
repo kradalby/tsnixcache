@@ -256,7 +256,8 @@ The server checks the spool every 10 minutes:
   write;
 - unused compressed NARs become eligible after 30 days without a read;
 - startup removes abandoned uploads and unfinished compressed NARs. Finished
-  ones survive a restart.
+  ones survive a restart, unless zstd serving is now off. Their first read
+  checks them, and a damaged one is built again.
 
 The compressed cache has a 50 GiB file-data budget and evicts the least recently
 used files. It never grows beyond the space still free on the spool filesystem,
