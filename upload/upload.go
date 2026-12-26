@@ -64,6 +64,9 @@ var errIncompleteNar = errors.New("server answered before the NAR stream complet
 // import deadline.
 var errImportWedged = errors.New("server did not answer the narinfo PUT within the import deadline")
 
+// errNoStorePath marks a push whose operands name nothing in the store.
+var errNoStorePath = errors.New("upload: nix path-info named no store path")
+
 // errRefCycle marks a path that could never be scheduled because it sits in a
 // reference cycle, so no ordering satisfies "references first".
 var errRefCycle = errors.New("not uploaded: reference cycle in the closure")
@@ -260,49 +263,71 @@ type pathMeta struct {
 // resolveClosure returns the full closure of roots, the store paths that roots
 // name, and the roots that are gone from the store.
 //
-// One unresolvable root fails the whole `nix path-info` invocation — it exits
-// non-zero having written no JSON at all, so the other roots resolve to nothing.
-// That is routine in production: auto-GC removes a path while it sits in watch's
-// retry queue, and from then on every poll containing it loses the up-to-199
-// healthy paths behind it. So on failure, retry once without the roots that no
-// longer exist; anything still failing is nix's own problem to report.
+// A root can be a symlink that a build moves at any time, so nix follows it once
+// and everything after that uses the answer.
 func resolveClosure(ctx context.Context, roots []string) ([]pathMeta, []string, []string, error) {
-	metas, tops, err := queryClosure(ctx, roots)
-	if err == nil {
-		return metas, tops, nil, nil
+	tops, gone, err := withoutGone(ctx, roots, storePaths)
+	if err != nil || len(tops) == 0 {
+		return nil, nil, gone, err
 	}
 
-	live, gone := splitGone(roots)
-	if len(gone) == 0 {
-		return nil, nil, nil, err
-	}
-
-	if len(live) == 0 {
-		return nil, nil, gone, nil
-	}
-
-	metas, tops, err = queryClosure(ctx, live)
+	metas, lost, err := withoutGone(ctx, tops, pathInfo)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 
-	return metas, tops, gone, nil
+	tops = slices.DeleteFunc(tops, func(p string) bool { return slices.Contains(lost, p) })
+
+	return metas, tops, append(gone, lost...), nil
 }
 
-// queryClosure returns the closure of roots and the store paths that roots name.
-// A root can be a symlink that a build moves at any time, so nix follows it once
-// and everything after that uses the answer.
-func queryClosure(ctx context.Context, roots []string) ([]pathMeta, []string, error) {
-	out, err := nixPathInfo(ctx, roots...)
+// withoutGone runs query over paths, and returns the paths that are gone.
+//
+// One unresolvable path fails the whole `nix path-info` invocation — it exits
+// non-zero having written no JSON at all, so the other paths resolve to nothing.
+// That is routine in production: auto-GC removes a path while it sits in watch's
+// retry queue, and from then on every poll containing it loses the up-to-199
+// healthy paths behind it. So on failure, retry once without the paths that no
+// longer exist; anything still failing is nix's own problem to report.
+func withoutGone[T any](
+	ctx context.Context, paths []string, query func(context.Context, []string) ([]T, error),
+) ([]T, []string, error) {
+	found, err := query(ctx, paths)
+	if err == nil {
+		return found, nil, nil
+	}
+
+	live, gone := splitGone(paths)
+	if len(gone) == 0 {
+		return nil, nil, err
+	}
+
+	if len(live) == 0 {
+		return nil, gone, nil
+	}
+
+	found, err = query(ctx, live)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	tops := strings.Fields(string(out))
+	return found, gone, nil
+}
 
-	metas, err := pathInfo(ctx, tops)
+// storePaths returns the store paths that roots name.
+func storePaths(ctx context.Context, roots []string) ([]string, error) {
+	out, err := nixPathInfo(ctx, roots...)
+	if err != nil {
+		return nil, err
+	}
 
-	return metas, tops, err
+	// Without operands, the next query would be about the flake in the working directory.
+	lines := strings.TrimRight(string(out), "\n")
+	if lines == "" {
+		return nil, errNoStorePath
+	}
+
+	return strings.Split(lines, "\n"), nil
 }
 
 // splitGone partitions roots into those still present in the store and those

@@ -873,11 +873,16 @@ func TestRunGraphOutcomes(t *testing.T) {
 	}
 }
 
-// fakeNix follows symlinks like nix does, and then points the first operand at
-// $FAKE_MOVE, if set, as a build that ends at that moment would.
+// fakeNix follows symlinks like nix does. Before the second query it does what
+// others can do to the store: point the first operand at $FAKE_MOVE and collect
+// $FAKE_COLLECT. That query takes only store paths that exist.
 const fakeNix = `#!/bin/sh
 shift
 if [ "$1" = -r ]; then
+	shift 2
+	for p; do
+		if [ -L "$p" ] || [ ! -e "$p" ]; then echo "bad operand $p" >&2; exit 1; fi
+	done
 	exec cat "$FAKE_CLOSURE"
 fi
 for p; do
@@ -885,6 +890,7 @@ for p; do
 	echo "$p"
 done
 [ -z "$FAKE_MOVE" ] || ln -sf "$FAKE_MOVE" "$1"
+[ -z "$FAKE_COLLECT" ] || rm -f "$FAKE_COLLECT"
 `
 
 // fakeClosure puts a nix on PATH that answers path-info with metas.
@@ -956,7 +962,9 @@ func TestClosureAsksOnlyWhatItNeeds(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			dir := t.TempDir()
+			dir := filepath.Join(t.TempDir(), "with space")
+			require.NoError(t, os.Mkdir(dir, 0o700))
+
 			full := func(name string) string { return filepath.Join(dir, name) }
 
 			metas := make([]pathMeta, 0, len(all))
@@ -972,6 +980,7 @@ func TestClosureAsksOnlyWhatItNeeds(t *testing.T) {
 			}
 
 			fakeClosure(t, metas)
+			require.NoError(t, os.WriteFile(full("elsewhere"), nil, 0o600))
 			require.NoError(t, os.Symlink(full(top), full("link")))
 			require.NoError(t, os.Symlink(full("link"), full("result")))
 
@@ -1021,36 +1030,56 @@ func TestClosureAsksOnlyWhatItNeeds(t *testing.T) {
 	}
 }
 
-// The link pointed at built when nix read it, so built is what was asked for.
+// The link pointed at built when nix read it, so built is what was asked for,
+// also when another root is collected at that moment.
 func TestClosureKeepsRootWhenItsLinkMoves(t *testing.T) {
-	dir := t.TempDir()
-	built, dep, link := filepath.Join(dir, "built"), filepath.Join(dir, "dep"), filepath.Join(dir, "result")
+	for _, collect := range []bool{false, true} {
+		t.Run(fmt.Sprintf("collect=%t", collect), func(t *testing.T) {
+			dir := t.TempDir()
+			built, dep := filepath.Join(dir, "built"), filepath.Join(dir, "dep")
+			other, link := filepath.Join(dir, "other"), filepath.Join(dir, "result")
 
-	require.NoError(t, os.WriteFile(built, nil, 0o600))
-	require.NoError(t, os.WriteFile(dep, nil, 0o600))
-	require.NoError(t, os.Symlink(built, link))
-	fakeClosure(t, []pathMeta{
-		{Path: built, NarHash: testNarHash, References: []string{dep}},
-		{Path: dep, NarHash: testNarHash},
-	})
-	t.Setenv("FAKE_MOVE", dep)
+			for _, p := range []string{built, dep, other} {
+				require.NoError(t, os.WriteFile(p, nil, 0o600))
+			}
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.Copy(io.Discard, r.Body)
+			require.NoError(t, os.Symlink(built, link))
+			fakeClosure(t, []pathMeta{
+				{Path: built, NarHash: testNarHash, References: []string{dep}},
+				{Path: dep, NarHash: testNarHash},
+			})
+			t.Setenv("FAKE_MOVE", dep)
 
-		if r.Method == http.MethodHead && r.URL.Path != "/dep.narinfo" {
-			http.NotFound(w, r)
-		}
-	}))
-	defer server.Close()
+			roots := []string{link}
 
-	_, sum, err := Closure(t.Context(), server.URL, []string{link}, Options{Attempts: 1})
-	require.NoError(t, err)
-	require.Equal(t, 1, sum.Uploaded)
+			var failed []string
 
-	target, err := os.Readlink(link)
-	require.NoError(t, err)
-	require.Equal(t, dep, target)
+			if collect {
+				t.Setenv("FAKE_COLLECT", other)
+
+				roots = append(roots, other)
+				failed = []string{other}
+			}
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+
+				if r.Method == http.MethodHead && r.URL.Path != "/dep.narinfo" {
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+
+			_, sum, err := Closure(t.Context(), server.URL, roots, Options{Attempts: 1})
+			require.Equal(t, collect, err != nil, "%v", err)
+			require.Equal(t, failed, sum.Failed)
+			require.Equal(t, 1, sum.Uploaded)
+
+			target, err := os.Readlink(link)
+			require.NoError(t, err)
+			require.Equal(t, dep, target)
+		})
+	}
 }
 
 // Only what was answered before the failure may be skipped.
