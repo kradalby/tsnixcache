@@ -438,13 +438,14 @@ func TestDebounceCoalesces(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 
 	w := &Watcher{
-		StateDir:      filepath.Join(t.TempDir(), "state"),
-		DBPath:        dbPath,
-		StoreDir:      storeDir,
-		TargetURL:     "file:///tmp/tsnixcache-test-debounce",
-		CopyFn:        copyFn,
-		PollInterval:  10 * time.Second, // long; we rely on fsnotify events
-		DebounceDelay: 100 * time.Millisecond,
+		StateDir:     filepath.Join(t.TempDir(), "state"),
+		DBPath:       dbPath,
+		StoreDir:     storeDir,
+		TargetURL:    "file:///tmp/tsnixcache-test-debounce",
+		CopyFn:       copyFn,
+		PollInterval: 10 * time.Second, // long; we rely on fsnotify events
+		// Longer than a loaded builder takes to write the whole burst.
+		DebounceDelay: time.Second,
 	}
 
 	watchDone := make(chan error, 1)
