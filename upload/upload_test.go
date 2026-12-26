@@ -877,18 +877,21 @@ func TestRunGraphOutcomes(t *testing.T) {
 // others can do to the store: point the first operand at $FAKE_MOVE and collect
 // $FAKE_COLLECT. That query takes only store paths that exist.
 const fakeNix = `#!/bin/sh
-shift
+shift 2
 if [ "$1" = -r ]; then
-	shift 2
+	shift
 	for p; do
 		if [ -L "$p" ] || [ ! -e "$p" ]; then echo "bad operand $p" >&2; exit 1; fi
 	done
 	exec cat "$FAKE_CLOSURE"
 fi
+sep='['
 for p; do
 	while [ -L "$p" ]; do p=$(readlink "$p"); done
-	echo "$p"
+	printf '%s{"path":"%s"}' "$sep" "$p"
+	sep=,
 done
+echo ']'
 [ -z "$FAKE_MOVE" ] || ln -sf "$FAKE_MOVE" "$1"
 [ -z "$FAKE_COLLECT" ] || rm -f "$FAKE_COLLECT"
 `
@@ -906,6 +909,8 @@ func fakeClosure(t *testing.T, metas []pathMeta) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "nix"),
 		[]byte(fakeNix), 0o700)) // #nosec G306 -- must be executable
 	t.Setenv("FAKE_CLOSURE", closure)
+	t.Setenv("FAKE_MOVE", "")
+	t.Setenv("FAKE_COLLECT", "")
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 

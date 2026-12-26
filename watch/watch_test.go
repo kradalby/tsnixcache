@@ -255,7 +255,7 @@ func captureLogs(t *testing.T) *syncBuffer {
 }
 
 // fakeNix puts a `nix` ahead of the real one on PATH, answering
-// `path-info -r --json` with a fixed closure and plain `path-info` with its operands. It lets a test drive the real
+// `path-info -r --json` with a fixed closure. It lets a test drive the real
 // upload path — and everything Watch wires into it — without a Nix store.
 func fakeNix(t *testing.T, paths []string) {
 	t.Helper()
@@ -284,7 +284,7 @@ func fakeNix(t *testing.T, paths []string) {
 	cat, err := exec.LookPath("cat")
 	require.NoError(t, err)
 
-	script := "#!/bin/sh\nshift\nif [ \"$1\" = -r ]; then exec '" + cat + "' '" + jsonPath + "'; fi\nprintf '%s\\n' \"$@\"\n"
+	script := "#!/bin/sh\nexec " + cat + " " + jsonPath + "\n"
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "nix"), []byte(script), 0o700)) // #nosec G306 -- must be executable
 
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
