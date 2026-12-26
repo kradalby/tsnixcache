@@ -7,10 +7,10 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"math"
 	"net"
 	"net/http"
@@ -872,75 +872,128 @@ func TestRunGraphOutcomes(t *testing.T) {
 	}
 }
 
-func TestPresentAsksFromTheTop(t *testing.T) {
+// fakeClosure puts a nix on PATH that answers path-info with metas.
+func fakeClosure(t *testing.T, metas []pathMeta) {
+	t.Helper()
+
+	blob, err := json.Marshal(metas)
+	require.NoError(t, err)
+
+	cat, err := exec.LookPath("cat")
+	require.NoError(t, err)
+
+	dir := t.TempDir()
+	closure := filepath.Join(dir, "closure.json")
+	require.NoError(t, os.WriteFile(closure, blob, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "nix"),
+		[]byte("#!/bin/sh\nexec "+cat+" "+closure+"\n"), 0o700)) // #nosec G306 -- must be executable
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func TestClosureAsksOnlyWhatItNeeds(t *testing.T) {
 	const top, top2, mid, lib, libc, low = "top", "top2", "mid", "lib", "libc", "low"
 
 	// top ── mid ── low
 	//    └── lib ── libc ── low
 	// top2 ── lib
-	metas := []pathMeta{
-		{Path: top, References: []string{top, mid, lib}},
-		{Path: top2, References: []string{lib}},
-		{Path: mid, References: []string{low}},
-		{Path: lib, References: []string{libc, outOfClosure}},
-		{Path: libc, References: []string{low}},
-		{Path: low},
+	refs := map[string][]string{
+		top: {top, mid, lib}, top2: {lib}, mid: {low}, lib: {libc}, libc: {low}, low: nil,
 	}
+	all := []string{top, top2, mid, lib, libc, low}
 
 	tests := []struct {
-		name    string
-		has     []string
-		broken  string
-		asked   []string
-		present []string
+		name     string
+		roots    []string
+		has      []string
+		status   int // answers every HEAD, if set
+		heads    []string
+		uploaded []string
 	}{
+		{name: "all there", roots: []string{top, top2}, has: all, heads: []string{top, top2}},
 		{
-			name: "all there", has: []string{top, top2},
-			asked: []string{top, top2}, present: []string{top, top2, mid, lib, libc, low},
+			name: "new top", roots: []string{top, top2}, has: []string{top2, mid, lib, libc, low},
+			heads: []string{top, top, top2, mid, lib}, uploaded: []string{top},
 		},
 		{
-			name: "new top", has: []string{top2, mid, lib},
-			asked: []string{top, top2, mid}, present: []string{top2, mid, lib, libc, low},
+			name: "nothing there", roots: []string{top, top2},
+			heads: append(slices.Clone(all), all...), uploaded: all,
 		},
-		{name: "nothing there", asked: []string{top, top2, mid, lib, low, libc}},
-		{name: "server fails", broken: mid, asked: []string{top, top2, mid, lib}},
+		// The server's top came from another build, which did not refer to mid.
+		{
+			name: "missing root below a hit", roots: []string{top, mid, top2}, has: []string{top, top2, low},
+			heads: []string{top, top2, mid, mid, low}, uploaded: []string{mid},
+		},
+		{
+			name: "missing path needs what is below a hit", roots: []string{top, top2}, has: []string{top, libc},
+			heads: []string{top, top2, top2, lib, lib, libc}, uploaded: []string{top2, lib},
+		},
+		{name: "root is a symlink", roots: []string{"result"}, has: all, heads: all},
+		{
+			name: "server fails", roots: []string{top}, status: http.StatusServiceUnavailable,
+			heads: append([]string{top}, all...), uploaded: all,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			full := func(name string) string { return filepath.Join(dir, name) }
+
+			metas := make([]pathMeta, 0, len(all))
+			for _, name := range all {
+				require.NoError(t, os.WriteFile(full(name), []byte(name), 0o600))
+
+				m := pathMeta{Path: full(name), NarHash: testNarHash}
+				for _, ref := range refs[name] {
+					m.References = append(m.References, full(ref))
+				}
+
+				metas = append(metas, m)
+			}
+
+			fakeClosure(t, metas)
+
+			roots := make([]string, 0, len(tt.roots))
+			for _, name := range tt.roots {
+				roots = append(roots, full(name))
+			}
+
 			var (
-				mu    sync.Mutex
-				asked []string
+				mu              sync.Mutex
+				heads, uploaded []string
+				reported        = make(map[string]int)
 			)
 
-			u := newUploader("http://cache", Options{Jobs: 1})
-			u.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-				path := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/"), ".narinfo")
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				name, isNarInfo := strings.CutSuffix(strings.TrimPrefix(r.URL.Path, "/"), ".narinfo")
 
 				mu.Lock()
 				defer mu.Unlock()
 
-				asked = append(asked, path)
+				switch {
+				case r.Method == http.MethodHead:
+					heads = append(heads, name)
 
-				if path == tt.broken {
-					return nil, errStalled
+					if tt.status != 0 {
+						w.WriteHeader(tt.status)
+					} else if !slices.Contains(tt.has, name) {
+						http.NotFound(w, r)
+					}
+				case isNarInfo:
+					uploaded = append(uploaded, name)
 				}
+			}))
+			defer server.Close()
 
-				status := http.StatusNotFound
-				if slices.Contains(tt.has, path) {
-					status = http.StatusOK
-				}
-
-				return &http.Response{StatusCode: status, Body: http.NoBody}, nil
-			})}
-
-			present := slices.Collect(maps.Keys(u.present(t.Context(), buildGraph(metas))))
-			require.ElementsMatch(t, tt.present, present)
-
-			if tt.broken != "" {
-				require.Subset(t, tt.asked, asked)
-			} else {
-				require.ElementsMatch(t, tt.asked, asked)
-			}
+			_, sum, err := Closure(t.Context(), server.URL, roots, Options{Attempts: 1, OnPath: func(s Stats) {
+				reported[filepath.Base(s.Path)]++
+			}})
+			require.NoError(t, err)
+			require.ElementsMatch(t, tt.heads, heads)
+			require.ElementsMatch(t, tt.uploaded, uploaded)
+			require.Equal(t, len(tt.uploaded), sum.Uploaded)
+			require.Equal(t, len(all)-len(tt.uploaded), sum.Skipped)
+			require.Equal(t, map[string]int{top: 1, top2: 1, mid: 1, lib: 1, libc: 1, low: 1}, reported)
 		})
 	}
 }
