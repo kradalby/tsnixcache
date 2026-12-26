@@ -26,7 +26,7 @@ has no signature:
 | Built on a remote builder that does not sign         | Yes                       |
 | Built on a remote builder that signs                 | No, looks like a download |
 | Downloaded with a signature                          | Only below a built path   |
-| Downloaded or copied without one                     | Yes, looks like a build   |
+| Downloaded or copied unsigned, names its derivation  | Yes, looks like a build   |
 | Derivation (`.drv`), flake input, or `nix store add` | Only below a built path   |
 | Downloaded, later rebuilt with `--rebuild`           | Usually not               |
 
@@ -36,7 +36,8 @@ was downloaded instead of built.
 Paths that an older version queued before an upgrade are still uploaded.
 
 `push` and `watch` ask the cache for the requested paths first, and then only for
-what the missing ones refer to. A closure the cache already has costs one request.
+what the missing ones refer to. A closure the cache already has costs one
+request per requested path.
 
 ## Retry a manual push
 
