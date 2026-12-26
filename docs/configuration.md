@@ -97,7 +97,7 @@ Use the public key printed during server setup:
 The watcher pushes what this machine builds in the background and keeps failed
 work on disk. `postBuildHook.enable` is the alternative: each build waits for its
 push, and nothing is retried later. One is enough, unless a remote builder signs
-its outputs: only the hook sends those. See
+its outputs: only the hook sends each of those. See
 [Push resilience](push-resilience.md#what-watch-uploads) for the exact rule.
 
 ## Configure a nix-darwin client
