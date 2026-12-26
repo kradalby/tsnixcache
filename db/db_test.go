@@ -310,6 +310,96 @@ func TestTruncatedState(t *testing.T) {
 	require.Zero(t, info.Size())
 }
 
+// A first start can stop anywhere before the baseline is recorded. The next one
+// must finish the job, and only then treat empty state as damage.
+func TestInterruptedFirstStart(t *testing.T) {
+	for name, stop := range map[string]func(t *testing.T, path string){
+		"before schema": func(t *testing.T, path string) {
+			t.Helper()
+
+			_, err := createState(path, path+".init")
+			require.NoError(t, err)
+		},
+		"before baseline": func(t *testing.T, path string) {
+			t.Helper()
+
+			d, err := Open(t.Context(), path)
+			require.NoError(t, err)
+			require.NoError(t, d.Close())
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(privateDir(t), "watch.sqlite")
+			stop(t, path)
+
+			d, err := Open(t.Context(), path)
+			require.NoError(t, err)
+			require.True(t, d.Created)
+			require.NoError(t, d.Initialize(t.Context(), dbsqlc.InitializeParams{Cursor: 42}))
+			require.NoError(t, d.Close())
+
+			// A marker left behind must not hide later damage.
+			require.NoError(t, os.WriteFile(path+".init", nil, 0o600))
+
+			d, err = Open(t.Context(), path)
+			require.NoError(t, err)
+			require.False(t, d.Created)
+			cp, err := d.Checkpoint(t.Context())
+			require.NoError(t, err)
+			require.EqualValues(t, 42, cp.Cursor)
+			require.NoError(t, d.Close())
+
+			require.NoError(t, os.Truncate(path, 0))
+			_, err = Open(t.Context(), path)
+			require.ErrorIs(t, err, errEmptyState)
+		})
+	}
+}
+
+// Older versions left no marker, and pending work without a checkpoint is damage.
+func TestUnfinishedStateWithoutMarker(t *testing.T) {
+	path := filepath.Join(privateDir(t), "watch.sqlite")
+
+	reopen := func() *DB {
+		d, err := Open(t.Context(), path)
+		require.NoError(t, err)
+		require.NoError(t, d.Close())
+		require.NoError(t, os.RemoveAll(path+".init"))
+
+		return d
+	}
+
+	reopen()
+	require.True(t, reopen().Created)
+
+	d, err := Open(t.Context(), path)
+	require.NoError(t, err)
+	require.NoError(t, d.Discover(t.Context(), dbsqlc.DiscoverParams{Path: "a", SourceID: 1}))
+	require.NoError(t, d.Close())
+	require.False(t, reopen().Created)
+}
+
+func TestRejectForeignMarker(t *testing.T) {
+	dir := privateDir(t)
+	path := filepath.Join(dir, "watch.sqlite")
+	other := filepath.Join(dir, "other")
+	require.NoError(t, os.WriteFile(other, []byte("keep"), 0o600))
+
+	require.NoError(t, os.Symlink(other, path+".init"))
+	_, err := Open(t.Context(), path)
+	require.Error(t, err)
+	require.NoFileExists(t, path)
+
+	require.NoError(t, os.Rename(other, path+".init"))
+	_, err = Open(t.Context(), path)
+	require.ErrorIs(t, err, errBadMarker)
+	require.NoFileExists(t, path)
+
+	got, err := os.ReadFile(path + ".init") // #nosec G304 -- test-owned temporary file.
+	require.NoError(t, err)
+	require.Equal(t, "keep", string(got))
+}
+
 func TestStateDirectoryPermissions(t *testing.T) {
 	dir := privateDir(t)
 	require.NoError(t, os.Chmod(dir, 0o755)) // #nosec G302 -- exercises refusal of public state directories.
