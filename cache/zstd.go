@@ -135,12 +135,13 @@ func (l *zstdLease) copyTo(ctx context.Context, w io.Writer, flush func() error)
 		finished, buildErr := l.flight.finished, l.flight.err
 		l.srv.zstdCacheMu.Unlock()
 
-		// Before the rest is sent: a failed build must not look complete.
+		// Before every chunk: a failed build must not look complete, nor hold its
+		// disk space for a slow reader.
 		if buildErr != nil {
 			return buildErr
 		}
 
-		for off < written {
+		if off < written {
 			n, err := l.flight.file.ReadAt(buf[:min(int64(len(buf)), written-off)], off)
 			if n == 0 && err != nil {
 				return err
@@ -152,6 +153,8 @@ func (l *zstdLease) copyTo(ctx context.Context, w io.Writer, flush func() error)
 			}
 
 			off += int64(n)
+
+			continue
 		}
 
 		if finished {
@@ -361,14 +364,39 @@ func (srv *Server) zstdInfo(narHash string) (string, uint64, bool) {
 	return e.fileHash, e.size, true
 }
 
-// zstdBusy reports whether a copy of a NAR of narSize bytes would have to queue
-// or might not fit the budget at all.
+// zstdBusy reports whether a client is better off with the uncompressed NAR: a
+// copy would have to queue, might not fit, or could not be written just now.
 func (srv *Server) zstdBusy(narHash string, narSize uint64) bool {
+	avail := srv.zstdAvail()
+
 	srv.zstdCacheMu.Lock()
 	defer srv.zstdCacheMu.Unlock()
 
-	return narSize > srv.zstdCacheLimit ||
+	limit := min(srv.zstdCacheLimit, avail)
+	pinnedFull := srv.zstdLRU.Len() == 0 && srv.zstdCacheBytes+zstdReservationChunk > limit
+
+	// What reserveZstd could grant after evicting everything.
+	room := min(srv.zstdCacheLimit, (avail+srv.zstdCacheBytes)/2)
+
+	return pinnedFull || narSize > room || time.Now().Before(srv.zstdBrokenUntil) ||
 		srv.zstdFlights[narHash] == nil && len(srv.zstdFlights) >= cap(srv.zstdSem)
+}
+
+// zstdBroken notes that copies cannot be written, so that narinfos offer
+// uncompressed NARs until the next try. It returns err.
+func (srv *Server) zstdBroken(err error) error {
+	if errors.Is(err, errCacheClosed) {
+		return err
+	}
+
+	slog.Warn("zstd cache: cannot write, offering uncompressed NARs", "for", zstdRetry, "err", err)
+
+	srv.zstdCacheMu.Lock()
+	defer srv.zstdCacheMu.Unlock()
+
+	srv.zstdBrokenUntil = time.Now().Add(zstdRetry)
+
+	return err
 }
 
 // acquireZstd returns a copy to read, starting a build when there is none. It
@@ -430,7 +458,13 @@ func (srv *Server) zstdLease(ctx context.Context, pi *store.PathInfo) (*zstdLeas
 
 	flight := srv.zstdFlights[pi.NarHash]
 	if flight == nil {
-		if len(srv.zstdFlights) >= 2*cap(srv.zstdSem) {
+		if narSize(pi.NarSize) > srv.zstdCacheLimit {
+			srv.zstdCacheMu.Unlock()
+
+			return nil, errZstdFull
+		}
+
+		if len(srv.zstdFlights) >= zstdMaxPending {
 			srv.zstdCacheMu.Unlock()
 
 			return nil, errZstdBusy
@@ -482,7 +516,9 @@ func (srv *Server) zstdLease(ctx context.Context, pi *store.PathInfo) (*zstdLeas
 }
 
 // leaveFlightLocked drops one reader. The last one to leave a finished build
-// releases it, and must delete its entry when this reports true.
+// releases it, and must delete its entry when this reports true. A failed build
+// keeps its charge until then: readers hold its file open, so the disk space is
+// still in use.
 func (srv *Server) leaveFlightLocked(flight *zstdFlight) bool {
 	flight.waiters--
 	if flight.waiters > 0 || !flight.finished {
@@ -522,8 +558,11 @@ func (srv *Server) buildZstdFlight(pi *store.PathInfo, flight *zstdFlight) {
 
 	flight.entry, flight.err, flight.finished = entry, err, true
 	if entry != nil {
-		srv.zstdCache[pi.NarHash] = entry
 		entry.pins = 1
+	}
+
+	if err == nil {
+		srv.zstdCache[pi.NarHash] = entry
 	}
 
 	// Off the list now, not when the last reader leaves: slow readers of a
@@ -563,31 +602,36 @@ func (w *zstdWriter) Write(p []byte) (int, error) {
 
 	err := w.srv.reserveZstd(w.entry, charged-w.entry.charged)
 	if err != nil {
-		return 0, err
+		return 0, w.srv.zstdBroken(err)
 	}
 
 	n, err := w.file.Write(p)
 	w.entry.size += uint64(n) // #nosec G115 -- Write returns a nonnegative count.
 
 	if err != nil {
-		return n, err
+		return n, w.srv.zstdBroken(err)
 	}
 
-	// Readers join only once there is a byte to send, so a build that fails
-	// before that can still answer with an error status.
+	// Only this goroutine sets the file, so it can look without the lock.
+	file := w.flight.file
+	if file == nil {
+		file, err = os.Open(w.entry.path)
+		if err != nil {
+			return n, w.srv.zstdBroken(err)
+		}
+	}
+
 	w.srv.zstdCacheMu.Lock()
 	defer w.srv.zstdCacheMu.Unlock()
 
-	w.flight.written += int64(n)
+	// Readers join only once there is a byte to send, so a build that fails
+	// before that can still answer with an error status.
 	if w.flight.file == nil {
-		w.flight.file, err = os.Open(w.entry.path)
-		if err != nil {
-			return n, err
-		}
-
+		w.flight.file = file
 		close(w.flight.started)
 	}
 
+	w.flight.written += int64(n)
 	w.flight.signalLocked()
 
 	return n, nil
@@ -720,6 +764,8 @@ func (srv *Server) SweepZstdCache(maxIdle time.Duration) int {
 	return removed
 }
 
+// compressToZstdCache builds the copy. An entry returned with an error is a
+// partial one, for the caller to delete.
 func (srv *Server) compressToZstdCache(
 	ctx context.Context,
 	pi *store.PathInfo,
@@ -727,38 +773,29 @@ func (srv *Server) compressToZstdCache(
 ) (*zstdEntry, error) {
 	tmp, err := os.CreateTemp(srv.zstdCacheDir, zstdPrefix+"*.tmp")
 	if err != nil {
-		return nil, err
+		return nil, srv.zstdBroken(err)
 	}
+	defer tmp.Close()
 
 	e := &zstdEntry{key: pi.NarHash, path: tmp.Name()}
-	complete := false
-
-	defer func() {
-		_ = tmp.Close()
-
-		if !complete {
-			srv.deleteZstd(e)
-		}
-	}()
-
 	hasher := sha256.New()
 	writer := &zstdWriter{srv: srv, entry: e, file: tmp, flight: flight}
 
 	enc, err := nixcompress.Encoder(ctx, io.MultiWriter(writer, hasher), compressionZstd, false)
 	if err != nil {
-		return nil, err
+		return e, err
 	}
 
 	writeErr := nar.Write(enc, filepath.Join(srv.storeRoot, pi.StorePath))
 
 	err = errors.Join(writeErr, enc.Close(), ctx.Err())
 	if err != nil {
-		return nil, err
+		return e, err
 	}
 
 	err = tmp.Close()
 	if err != nil {
-		return nil, err
+		return e, srv.zstdBroken(err)
 	}
 
 	e.fileHash = nixbase32.EncodeToString(hasher.Sum(nil))
@@ -767,11 +804,10 @@ func (srv *Server) compressToZstdCache(
 
 	err = os.Rename(e.path, path)
 	if err != nil {
-		return nil, err
+		return e, srv.zstdBroken(err)
 	}
 
 	e.path = path
-	complete = true
 
 	return e, nil
 }

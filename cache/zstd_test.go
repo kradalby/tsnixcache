@@ -11,6 +11,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -242,12 +243,16 @@ func TestZstdReaderFollowsBuild(t *testing.T) {
 		require.Equal(t, "second", string(tail))
 
 		srv.zstdCacheMu.Lock()
-		flight.finished, flight.err = true, buildErr
+		flight.finished, flight.err, flight.entry = true, buildErr, w.entry
+		w.entry.pins = 1
 
 		delete(srv.zstdFlights, key)
 		flight.signalLocked()
-		srv.leaveFlightLocked(flight)
+		require.False(t, srv.leaveFlightLocked(flight))
 		srv.zstdCacheMu.Unlock()
+
+		// The reader still holds the file, so its space is not free yet.
+		require.EqualValues(t, zstdReservationChunk, srv.zstdCacheBytes)
 
 		rest, err := io.ReadAll(pr)
 		require.ErrorIs(t, err, buildErr)
@@ -256,6 +261,8 @@ func TestZstdReaderFollowsBuild(t *testing.T) {
 		lease.Close()
 		require.NoError(t, tmp.Close())
 		require.ErrorIs(t, flight.file.Close(), os.ErrClosed, "the last reader closes the file")
+		require.Zero(t, srv.zstdCacheBytes)
+		require.NoFileExists(t, file)
 	}
 }
 
@@ -737,10 +744,18 @@ func TestZstdPendingFlightsBounded(t *testing.T) {
 		require.ErrorIs(t, group.Wait(), context.Canceled)
 	}
 
-	for i := range 100 {
-		_, err := srv.acquireZstd(t.Context(), &store.PathInfo{NarHash: fmt.Sprintf("overflow-%d", i)})
-		require.ErrorIs(t, err, errZstdBusy)
+	srv.zstdCacheMu.Lock()
+	for i := len(srv.zstdFlights); i < zstdMaxPending; i++ {
+		srv.zstdFlights[fmt.Sprintf("pending-%d", i)] = &zstdFlight{}
 	}
+	srv.zstdCacheMu.Unlock()
+
+	_, err := srv.acquireZstd(t.Context(), &store.PathInfo{NarHash: "overflow"})
+	require.ErrorIs(t, err, errZstdBusy)
+
+	srv.zstdCacheMu.Lock()
+	maps.DeleteFunc(srv.zstdFlights, func(key string, _ *zstdFlight) bool { return strings.HasPrefix(key, "pending-") })
+	srv.zstdCacheMu.Unlock()
 
 	require.NoError(t, srv.Close())
 	require.Empty(t, srv.zstdFlights)

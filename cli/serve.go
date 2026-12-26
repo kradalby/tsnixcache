@@ -758,9 +758,8 @@ func runSpoolSweeper(ctx context.Context, srv *cache.Server) {
 }
 
 const (
-	// A cold narinfo GET waits for the whole NAR to compress before its first
-	// byte, so keep copies long enough that later clients and CI runs reuse
-	// them. The cache's size budget, not this, bounds the disk use.
+	// A cold download runs at the speed of the compressor, so keep copies long
+	// enough that later clients and CI runs reuse them. The cache's size budget, not this, bounds the disk use.
 	zstdMaxIdle = 30 * 24 * time.Hour
 
 	// A spool file's mtime advances as the upload streams into it, so "idle"
