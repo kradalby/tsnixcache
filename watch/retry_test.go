@@ -286,6 +286,33 @@ func TestExpirySurvivesReplay(t *testing.T) {
 	require.ErrorIs(t, err, sql.ErrNoRows)
 }
 
+// Paths nobody built must move the cursor without being uploaded, or every poll
+// would read them again.
+func TestOnlyBuiltPathsAreQueued(t *testing.T) {
+	var got []string
+
+	f := newRetryFixture(t, func(_ context.Context, _ string, names []string) (upload.Summary, error) {
+		got = append(got, names...)
+
+		return upload.Summary{Uploaded: len(names)}, nil
+	})
+	insertPaths(t, f.source, fixturePaths(pollLimit+10)...)
+
+	_, err := f.source.ExecContext(t.Context(), `UPDATE ValidPaths SET ultimate = NULL`)
+	require.NoError(t, err)
+	insertPaths(t, f.source, "built")
+
+	_, err = f.source.ExecContext(t.Context(), `INSERT INTO ValidPaths (path, ultimate) VALUES ('last', NULL)`)
+	require.NoError(t, err)
+
+	pollAll(t, f.p)
+	require.Equal(t, []string{"built"}, got)
+
+	cp, err := f.p.state.Checkpoint(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, "last", cp.Anchor)
+}
+
 func TestLivePaths(t *testing.T) {
 	source := openTestDB(t)
 	paths := fixturePaths(600)

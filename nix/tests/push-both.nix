@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Kristoffer Dalby
 # SPDX-License-Identifier: EUPL-1.2
 
-# Post-build-hook (primary) and watch (fallback) enabled together.
+# Post-build-hook and watch enabled together.
 {
   pkgs,
   tsnixcache,
@@ -66,9 +66,12 @@ in
     hp_build = outp.split("/")[-1][:32]
     server.succeed(f"curl -sf http://localhost:5000/{hp_build}.narinfo")
 
-    # An added (non-built) path is caught only by the watch fallback.
-    p = client.succeed("echo tsnixcache-both-test > /tmp/wf && nix-store --add /tmp/wf").strip()
-    hp_add = p.split("/")[-1][:32]
-    server.wait_until_succeeds(f"curl -sf http://localhost:5000/{hp_add}.narinfo", timeout=60)
+    # The hook gives up on a path while the cache is down. The watcher does not.
+    server.succeed("systemctl stop tsnixcache")
+    outp = client.succeed("nix-build --no-out-link ${common.buildMany} --argstr prefix outage --arg count 1").strip()
+    server.succeed("systemctl start tsnixcache")
+    server.wait_for_open_port(5000)
+    hp_outage = outp.split("/")[-1][:32]
+    server.wait_until_succeeds(f"curl -sf http://localhost:5000/{hp_outage}.narinfo", timeout=180)
   '';
 }

@@ -45,7 +45,7 @@ func TestWatchCommands(t *testing.T) {
 
 			defer source.Close()
 
-			_, err = source.ExecContext(t.Context(), `CREATE TABLE ValidPaths(id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT UNIQUE, narSize INTEGER)`)
+			_, err = source.ExecContext(t.Context(), `CREATE TABLE ValidPaths(id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT UNIQUE, narSize INTEGER, deriver TEXT, ultimate INTEGER DEFAULT 1, sigs TEXT)`)
 			require.NoError(t, err)
 
 			if mode == startupFailure {

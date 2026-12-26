@@ -61,6 +61,8 @@ nix build .
 ## What the recipe guarantees
 
 - A long build with no registered outputs does not stop the watcher.
+- Finished outputs are uploaded while the job still builds. A result that was
+  downloaded instead of built is not; add `tsnixcache push` if you need it.
 - The exit trap requests an authenticated final drain after success or failure.
 - A build failure keeps its exit status.
 - A successful build fails when the final upload fails.

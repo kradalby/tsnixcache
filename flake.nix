@@ -368,7 +368,7 @@
             import ./nix/tests/gc.nix { inherit pkgs tsnixcache tsnixcacheModule; }
           );
 
-          # Auto-push: post-build-hook (exact), watch (fallback), and both together.
+          # Auto-push: post-build-hook, watch, and both together.
           push-hook = pkgs.testers.nixosTest (
             import ./nix/tests/push-hook.nix {
               inherit
