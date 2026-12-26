@@ -495,7 +495,7 @@ func (srv *Server) SweepSpool(maxIdle time.Duration) int {
 
 // registerMetrics builds and registers everything /metrics serves.
 func (srv *Server) registerMetrics(reg *prometheus.Registry, physStoreDir string, cfg Config) {
-	// A push HEADs every path in a closure to decide what to upload, so a
+	// A push HEADs what it may have to upload, so a
 	// healthy push of mostly-new paths is thousands of misses. Labelling by
 	// method keeps that out of the substituter hit ratio.
 	srv.narInfoHits = prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -644,8 +644,8 @@ func (srv *Server) handleHeadNarInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// A HEAD only answers "do you have this path" — `tsnixcache push` HEADs every
-	// path in a closure to decide what to upload. Its hit/miss counts are labelled
+	// A HEAD only answers "do you have this path" — `tsnixcache push` HEADs
+	// what it may have to upload. Its hit/miss counts are labelled
 	// separately from a GET's: a healthy push of new paths is thousands of misses.
 	ni, err := srv.buildNarInfo(r.Context(), hash, false)
 	if err != nil {

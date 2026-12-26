@@ -576,8 +576,8 @@ func TestPanelsAvoidUnplottedGauges(t *testing.T) {
 func TestHitRatioDenominatorIsReal(t *testing.T) {
 	// Spelled out rather than built from the package's own constants, so a
 	// change to those does not quietly move the goalposts.
-	// method="get" is part of the pin, not incidental: a push HEADs every path
-	// in its closure, so a ratio counting HEADs collapses during a healthy push.
+	// method="get" is part of the pin, not incidental: a push HEADs what it
+	// may upload, so a ratio counting HEADs collapses during a healthy push.
 	const want = `sum(rate(tsnixcache_narinfo_hits_total{method="get"}[$__rate_interval])) / ` +
 		`(sum(rate(tsnixcache_narinfo_hits_total{method="get"}[$__rate_interval])) + ` +
 		`sum(rate(tsnixcache_narinfo_misses_total{method="get"}[$__rate_interval])))`

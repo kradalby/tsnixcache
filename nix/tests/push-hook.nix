@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Kristoffer Dalby
 # SPDX-License-Identifier: EUPL-1.2
 
-# Auto-push via nix post-build-hook only (the exact, recommended mechanism).
+# Auto-push via nix post-build-hook only.
 {
   pkgs,
   tsnixcache,

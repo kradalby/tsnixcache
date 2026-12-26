@@ -277,7 +277,8 @@ type ValidPath struct {
 
 // builtPath matches build outputs. Nix sets ultimate only for builds on this
 // machine. An output copied back from a remote builder has a deriver and, unlike
-// a download, no signature.
+// most downloads, no signature. An unsigned download looks the same and is taken
+// too: one extra request beats a lost build.
 const builtPath = `(COALESCE(ultimate, 0) = 1 OR (COALESCE(deriver, '') != '' AND COALESCE(sigs, '') = ''))`
 
 // NewValidPaths queries ValidPaths for rows with id > sinceID, returning the
