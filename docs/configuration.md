@@ -244,7 +244,7 @@ patches gVisor so that RACK recovers well. Turn it on with:
 systemd.services.tsnixcache.environment.TS_NETSTACK_ENABLE_RACK = "true";
 ```
 
-A plain `go build` has no patches. Leave RACK off there.
+A plain `go build` has no patches.
 
 See [Garbage collection](operations.md#garbage-collection) before adding rules.
 
