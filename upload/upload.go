@@ -271,7 +271,7 @@ func resolveClosure(ctx context.Context, roots []string) ([]pathMeta, []string, 
 		return nil, nil, gone, err
 	}
 
-	metas, lost, err := withoutGone(ctx, tops, pathInfo)
+	metas, lost, err := withoutGone(ctx, tops, closureOf)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -316,18 +316,26 @@ func withoutGone[T any](
 
 // storePaths returns the store paths that roots name.
 func storePaths(ctx context.Context, roots []string) ([]string, error) {
-	out, err := nixPathInfo(ctx, roots...)
+	metas, err := pathInfo(ctx, roots...)
 	if err != nil {
 		return nil, err
 	}
 
 	// Without operands, the next query would be about the flake in the working directory.
-	lines := strings.TrimRight(string(out), "\n")
-	if lines == "" {
+	if len(metas) == 0 {
 		return nil, errNoStorePath
 	}
 
-	return strings.Split(lines, "\n"), nil
+	paths := make([]string, 0, len(metas))
+	for _, m := range metas {
+		paths = append(paths, m.Path)
+	}
+
+	return paths, nil
+}
+
+func closureOf(ctx context.Context, paths []string) ([]pathMeta, error) {
+	return pathInfo(ctx, append([]string{"-r"}, paths...)...)
 }
 
 // splitGone partitions roots into those still present in the store and those
@@ -357,10 +365,11 @@ func splitGone(roots []string) ([]string, []string) {
 	return live, gone
 }
 
-// nixPathInfo returns what `nix path-info` prints for args.
-func nixPathInfo(ctx context.Context, args ...string) ([]byte, error) {
+// pathInfo runs `nix path-info --json` with args. nix has emitted both an object
+// keyed by path and an array of objects across versions, so we accept either.
+func pathInfo(ctx context.Context, args ...string) ([]pathMeta, error) {
 	// #nosec G204 -- nix is a fixed binary; args are store paths from the caller.
-	cmd := exec.CommandContext(ctx, "nix", append([]string{"path-info"}, args...)...)
+	cmd := exec.CommandContext(ctx, "nix", append([]string{"path-info", "--json"}, args...)...)
 
 	var stderr bytes.Buffer
 
@@ -372,18 +381,6 @@ func nixPathInfo(ctx context.Context, args ...string) ([]byte, error) {
 		// what actually went wrong — a store path that does not exist, or the hint
 		// to pass --extra-experimental-features nix-command — is on stderr.
 		return nil, fmt.Errorf("upload: nix path-info: %w\n%s", err, strings.TrimSpace(stderr.String()))
-	}
-
-	return out, nil
-}
-
-// pathInfo runs `nix path-info -r --json` over roots. nix has emitted both an
-// object keyed by path and an array of objects across versions, so we accept
-// either.
-func pathInfo(ctx context.Context, roots []string) ([]pathMeta, error) {
-	out, err := nixPathInfo(ctx, append([]string{"-r", "--json"}, roots...)...)
-	if err != nil {
-		return nil, err
 	}
 
 	var asMap map[string]pathMeta
