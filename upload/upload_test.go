@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -865,6 +867,79 @@ func TestRunGraphOutcomes(t *testing.T) {
 				} else {
 					require.NoError(t, s.Err)
 				}
+			}
+		})
+	}
+}
+
+func TestPresentAsksFromTheTop(t *testing.T) {
+	const top, top2, mid, lib, libc, low = "top", "top2", "mid", "lib", "libc", "low"
+
+	// top ── mid ── low
+	//    └── lib ── libc ── low
+	// top2 ── lib
+	metas := []pathMeta{
+		{Path: top, References: []string{top, mid, lib}},
+		{Path: top2, References: []string{lib}},
+		{Path: mid, References: []string{low}},
+		{Path: lib, References: []string{libc, outOfClosure}},
+		{Path: libc, References: []string{low}},
+		{Path: low},
+	}
+
+	tests := []struct {
+		name    string
+		has     []string
+		broken  string
+		asked   []string
+		present []string
+	}{
+		{
+			name: "all there", has: []string{top, top2},
+			asked: []string{top, top2}, present: []string{top, top2, mid, lib, libc, low},
+		},
+		{
+			name: "new top", has: []string{top2, mid, lib},
+			asked: []string{top, top2, mid}, present: []string{top2, mid, lib, libc, low},
+		},
+		{name: "nothing there", asked: []string{top, top2, mid, lib, low, libc}},
+		{name: "server fails", broken: mid, asked: []string{top, top2, mid, lib}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var (
+				mu    sync.Mutex
+				asked []string
+			)
+
+			u := newUploader("http://cache", Options{Jobs: 1})
+			u.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				path := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/"), ".narinfo")
+
+				mu.Lock()
+				defer mu.Unlock()
+
+				asked = append(asked, path)
+
+				if path == tt.broken {
+					return nil, errStalled
+				}
+
+				status := http.StatusNotFound
+				if slices.Contains(tt.has, path) {
+					status = http.StatusOK
+				}
+
+				return &http.Response{StatusCode: status, Body: http.NoBody}, nil
+			})}
+
+			present := slices.Collect(maps.Keys(u.present(t.Context(), buildGraph(metas))))
+			require.ElementsMatch(t, tt.present, present)
+
+			if tt.broken != "" {
+				require.Subset(t, tt.asked, asked)
+			} else {
+				require.ElementsMatch(t, tt.asked, asked)
 			}
 		})
 	}

@@ -9,7 +9,8 @@
 //
 // Paths upload in reference order (a path only after its references are present,
 // which nix-store --import requires) with bounded concurrency across independent
-// paths. Already-present paths are skipped after a cheap narinfo HEAD.
+// paths. Paths the server has are skipped after a cheap narinfo HEAD, which also
+// answers for everything below them.
 package upload
 
 import (
@@ -119,18 +120,32 @@ func Closure(ctx context.Context, targetURL string, roots []string, opts Options
 
 	start := time.Now()
 
-	stats := u.run(ctx, metas)
+	var stats []Stats
 
-	// A root that vanished fails alone rather than dropping out unreported: the
-	// caller asked for it, and exiting 0 on a path nobody uploaded is the worst
-	// outcome.
-	for _, p := range gone {
-		s := Stats{Path: p, Err: errPathGone}
+	report := func(s Stats) {
 		stats = append(stats, s)
 
 		if u.onPath != nil {
 			u.onPath(s)
 		}
+	}
+
+	present := u.present(ctx, buildGraph(metas))
+	metas = slices.DeleteFunc(metas, func(m pathMeta) bool {
+		if present[m.Path] {
+			report(Stats{Path: m.Path, NarSize: m.NarSize, Skipped: true})
+		}
+
+		return present[m.Path]
+	})
+
+	stats = append(stats, u.run(ctx, metas)...)
+
+	// A root that vanished fails alone rather than dropping out unreported: the
+	// caller asked for it, and exiting 0 on a path nobody uploaded is the worst
+	// outcome.
+	for _, p := range gone {
+		report(Stats{Path: p, Err: errPathGone})
 	}
 
 	sum := Summary{Paths: len(stats), Wall: time.Since(start)}
@@ -482,6 +497,85 @@ func (u *uploader) run(ctx context.Context, metas []pathMeta) []Stats {
 	}
 
 	return stats
+}
+
+// present returns the paths the server has, asking from the top of the closure
+// down. The server is a Nix store, where a valid path has all its references, so
+// one answer covers everything below that path.
+//
+// The first failed request ends the walk: against a dead server each one costs a
+// stall timeout. The paths not settled by then are asked for before their upload.
+func (u *uploader) present(ctx context.Context, g *graph) map[string]bool {
+	present := make(map[string]bool)
+	asked := make(map[string]bool)
+
+	var level []string
+
+	for p := range g.byPath {
+		if len(g.dependents[p]) == 0 {
+			asked[p] = true
+			level = append(level, p)
+		}
+	}
+
+	for len(level) > 0 {
+		found := make([]bool, len(level))
+
+		heads, headCtx := errgroup.WithContext(ctx)
+		heads.SetLimit(max(u.jobs, 1))
+
+		for i, p := range level {
+			heads.Go(func() error {
+				var err error
+
+				found[i], err = u.headNarInfo(headCtx, hashPartOf(p))
+
+				return err
+			})
+		}
+
+		err := heads.Wait()
+
+		var absent []string
+
+		for i, p := range level {
+			if found[i] {
+				g.markClosure(p, present)
+			} else {
+				absent = append(absent, p)
+			}
+		}
+
+		if err != nil {
+			break
+		}
+
+		level = nil
+
+		for _, p := range absent {
+			for _, ref := range g.byPath[p].References {
+				if _, ok := g.byPath[ref]; ok && !asked[ref] && !present[ref] {
+					asked[ref] = true
+					level = append(level, ref)
+				}
+			}
+		}
+	}
+
+	return present
+}
+
+// markClosure adds p and everything it references to set.
+func (g *graph) markClosure(p string, set map[string]bool) {
+	todo := []string{p}
+	for len(todo) > 0 {
+		p, todo = todo[len(todo)-1], todo[:len(todo)-1]
+
+		if _, ok := g.byPath[p]; ok && !set[p] {
+			set[p] = true
+			todo = append(todo, g.byPath[p].References...)
+		}
+	}
 }
 
 // hasFailedDep reports whether any in-closure reference of m has failed.
