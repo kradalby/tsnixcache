@@ -438,14 +438,13 @@ func TestDebounceCoalesces(t *testing.T) {
 		n := strings.Count(logs.String(), `msg="watch: debounce fired"`)
 		assert.GreaterOrEqual(c, n, 1)
 		assert.Equal(c, 1, n)
-	}, time.Second, 10*time.Millisecond)
 
-	mu.Lock()
-	defer mu.Unlock()
+		// The upload follows the log line.
+		mu.Lock()
+		defer mu.Unlock()
 
-	if !slices.Contains(allPaths, "/nix/store/aaa-debounce") {
-		t.Errorf("expected /nix/store/aaa-debounce in copied paths, got %v", allPaths)
-	}
+		assert.Contains(c, allPaths, "/nix/store/aaa-debounce")
+	}, 10*time.Second, 10*time.Millisecond)
 }
 
 // TestBaselineSkipsExistingPaths pins the baseline cursor: everything already
