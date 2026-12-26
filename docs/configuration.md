@@ -89,15 +89,15 @@ Use the public key printed during server setup:
   services.tsnixcache-client = {
     enable = true;
     publicKey = "cache.example.com:base64-public";
-    postBuildHook.enable = true;
     watch.enable = true;
   };
 }
 ```
 
-Both push what this machine builds, so one is enough. The post-build hook makes
-each build wait for its push and does not retry later. The watcher pushes in the
-background and keeps failed work on disk. See
+The watcher pushes what this machine builds in the background and keeps failed
+work on disk. `postBuildHook.enable` is the alternative: each build waits for its
+push, and nothing is retried later. One is enough, unless a remote builder signs
+its outputs: only the hook sends those. See
 [Push resilience](push-resilience.md#what-watch-uploads) for the exact rule.
 
 ## Configure a nix-darwin client

@@ -88,8 +88,8 @@ const (
 		`sum(rate(tsnixcache_nar_bytes_received_total` + rateWin + `))`
 
 	// method="get" only: the counters are labelled by request method, and a
-	// push does a presence HEAD for every path in the closure before it uploads
-	// anything (upload.headNarInfo). Counting those probes would make a pushing
+	// push asks for paths with HEAD before it uploads anything
+	// (upload.headNarInfo). Counting those probes would make a pushing
 	// client's misses swamp the reads the ratio is meant to describe.
 	hitsRateExpr   = `sum(rate(tsnixcache_narinfo_hits_total{method="get"}` + rateWin + `))`
 	missesRateExpr = `sum(rate(tsnixcache_narinfo_misses_total{method="get"}` + rateWin + `))`
@@ -136,7 +136,7 @@ const (
 		"apart."
 	descHitRatio = "Percentage of narinfo GETs answered from the store, " +
 		"hits/(hits+misses) over the panel's rate window. GETs only: a push probes " +
-		"every path in its closure with HEAD before uploading, so counting those " +
+		"with HEAD before uploading, so counting those " +
 		"would read as a collapsing hit ratio every time someone pushes. \"No data\" " +
 		"means no GET traffic in the window — an idle cache, not a broken one; the " +
 		"denominator is deliberately unfloored so this reads empty rather than " +

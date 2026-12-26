@@ -87,15 +87,12 @@ in
     def digest(path):
         return path.rsplit("/", 1)[-1][:32]
 
-    # Nobody built this one. It is registered first, so once the build below
-    # arrives, the watcher has already passed it.
+    # Nobody built this one. It must still be absent once the queue is empty.
     added = client.succeed("echo tsnixcache-watch-test > /tmp/wf && nix-store --add /tmp/wf").strip()
     built, = build("first", 1)
     drv = client.succeed(f"nix-store --query --deriver {built}").strip()
 
     server.wait_until_succeeds(f"curl -sf http://localhost:5000/{digest(built)}.narinfo", timeout=60)
-    for path in [added, drv]:
-        server.fail(f"curl -sf http://localhost:5000/{digest(path)}.narinfo")
     # Persist more registrations than the discovery batch while the cache is offline.
     server.succeed("systemctl stop tsnixcache")
     paths = build("offline", 520)
@@ -133,6 +130,8 @@ in
     pending(0, timeout=600)
     for path in paths:
         server.succeed(f"curl -fsS http://localhost:5000/{digest(path)}.narinfo > /dev/null")
+    for path in [added, drv]:
+        server.fail(f"curl -sf http://localhost:5000/{digest(path)}.narinfo")
     client.succeed("systemctl stop tsnixcache-watch")
     assert client.succeed("systemctl show -p Result --value tsnixcache-watch").strip() == "success"
 

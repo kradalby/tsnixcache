@@ -3,11 +3,11 @@
 
 # nix-darwin client module: substituters/keys plus auto-push on macOS.
 #
-# Battery: the post-build-hook has zero idle cost (it runs only when nix builds
-# something) and is the recommended primary mechanism. The watch daemon is a
-# fallback for paths that arrive outside the local daemon's builds; it is OFF by
-# default, uses parent-directory notifications, polls the DB only as a slow safety net,
-# and runs as a launchd Background job so macOS throttles/coalesces its timers.
+# Battery: the post-build-hook has zero idle cost, since it runs only when nix
+# builds something. The watch daemon pushes the same builds in the background and
+# retries. It is OFF by default, uses parent-directory notifications, polls the DB
+# only as a slow safety net, and runs as a launchd Background job so macOS
+# throttles/coalesces its timers.
 
 # callApp builds the package on the host's pkgs with the flake's pinned Go.
 { callApp }:
@@ -52,7 +52,7 @@ in
     };
 
     postBuildHook = {
-      enable = lib.mkEnableOption "auto-push built paths via nix post-build-hook (exact, recommended, zero idle cost)";
+      enable = lib.mkEnableOption "auto-push built paths via nix post-build-hook (each build waits for its push)";
 
       to = lib.mkOption {
         type = lib.types.str;

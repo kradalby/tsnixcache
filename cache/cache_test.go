@@ -656,7 +656,7 @@ func TestMetricsAfterHit(t *testing.T) {
 }
 
 // TestNarInfoHeadCountedSeparately pins push presence-probes out of the
-// substituter hit ratio. `tsnixcache push` HEADs every path in a closure, so a
+// substituter hit ratio. `tsnixcache push` HEADs what it may upload, so a
 // healthy push of mostly-new paths is thousands of misses; conflated with GETs
 // it drives the hit-ratio tile red during exactly the workload the cache exists
 // for.

@@ -77,7 +77,6 @@ Enable the NixOS client module with the public key printed above:
   services.tsnixcache-client = {
     enable = true;
     publicKey = "cache.example.com:base64-public";
-    postBuildHook.enable = true;
     watch.enable = true;
   };
 }

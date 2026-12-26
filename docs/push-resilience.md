@@ -8,30 +8,35 @@ Choose the delivery method that matches the caller:
 | `tsnixcache push`  | A person or script needs the result now                 | Returns non-zero when any path remains undelivered |
 | `tsnixcache watch` | Delivery must survive an outage or restart              | Keeps pending work on disk and retries later       |
 
-I recommend the watcher for CI and for machines that build. Use the post-build
-hook when a path must be in the cache before the build continues.
+I recommend the watcher for CI and for machines that build. The post-build hook
+costs nothing while idle, which suits a laptop, but it neither retries later nor
+fails the build. When a path must be in the cache before the next step, run
+`push` and check its exit status.
 
 ## What `watch` uploads
 
-The watcher uploads build outputs, together with whatever part of their closure
-the cache lacks. It decides from the Nix database:
+The watcher uploads build outputs, together with what they refer to and the cache
+lacks. The Nix database does not record exactly what was built, so the watcher
+takes every path that is marked as built here, or that names its derivation and
+has no signature:
 
 | Path                                                 | Uploaded                  |
 | ---------------------------------------------------- | ------------------------- |
 | Built here, also fixed-output and content-addressed  | Yes                       |
 | Built on a remote builder that does not sign         | Yes                       |
 | Built on a remote builder that signs                 | No, looks like a download |
-| Copied here unsigned, and records what built it      | Yes, looks like the above |
-| Downloaded from a cache                              | Only below a built path   |
+| Downloaded with a signature                          | Only below a built path   |
+| Downloaded or copied without one                     | Yes, looks like a build   |
 | Derivation (`.drv`), flake input, or `nix store add` | Only below a built path   |
-| Downloaded, later rebuilt with `--rebuild`           | No                        |
+| Downloaded, later rebuilt with `--rebuild`           | Usually not               |
 
 Use `tsnixcache push` for a path the watcher leaves out, such as a CI result that
 was downloaded instead of built.
 
-`push` and `watch` ask the cache about the top of a closure first. The cache is a
-Nix store, so when it has a path it also has everything that path refers to, and
-nothing below needs a request.
+Paths that an older version queued before an upgrade are still uploaded.
+
+`push` and `watch` ask the cache for the requested paths first, and then only for
+what the missing ones refer to. A closure the cache already has costs one request.
 
 ## Retry a manual push
 

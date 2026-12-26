@@ -69,6 +69,7 @@ in
     # The hook gives up on a path while the cache is down. The watcher does not.
     server.succeed("systemctl stop tsnixcache")
     outp = client.succeed("nix-build --no-out-link ${common.buildMany} --argstr prefix outage --arg count 1").strip()
+    client.wait_until_succeeds("journalctl -u tsnixcache-watch | grep -F 'watch: uploaded batch' | grep -F failed=1", timeout=120)
     server.succeed("systemctl start tsnixcache")
     server.wait_for_open_port(5000)
     hp_outage = outp.split("/")[-1][:32]
