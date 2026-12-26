@@ -219,6 +219,8 @@ def main() -> None:
             while True:
                 try:
                     evidence = check_phase(page, panels, phase)
+                    if phase == "recovered-target":
+                        freshness(panels)
                     break
                 except Exception as error:
                     save("attempt.json", {"phase": phase, "error": repr(error)})
@@ -238,8 +240,6 @@ def main() -> None:
                         (CONTROL / "failure.html").write_text(page.content())
                         raise
                     page.wait_for_timeout(500)
-            if phase == "recovered-target":
-                freshness(panels)
             page.screenshot(path=str(CONTROL / (phase + ".png")), full_page=True)
             save(phase + ".json", evidence)
             save("status.json", evidence)
