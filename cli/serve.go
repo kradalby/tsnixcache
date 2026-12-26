@@ -491,6 +491,7 @@ func runServe(ctx context.Context, cfg serveConfig) error {
 		StoreDir:          cfg.storeDir,
 		StoreRoot:         cfg.storeRoot,
 		ImportFn:          imp.Import,
+		Uploads:           imp.Uploads,
 		ImportConcurrency: cfg.importConcurrency,
 		MaxNarSize:        cfg.maxNarSize,
 	})
@@ -683,6 +684,7 @@ func newImporter(cfg serveConfig) *niximport.Importer {
 		NixStoreURI: nixURI,
 		UseExternal: cfg.externalCompression,
 		MaxNarSize:  cfg.maxNarSize,
+		Uploads:     new(niximport.Uploads),
 	}
 }
 
