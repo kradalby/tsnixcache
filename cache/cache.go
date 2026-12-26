@@ -36,6 +36,7 @@ import (
 	"github.com/kradalby/tsnixcache/nar"
 	"github.com/kradalby/tsnixcache/narinfo"
 	"github.com/kradalby/tsnixcache/nixcompress"
+	"github.com/kradalby/tsnixcache/niximport"
 	"github.com/kradalby/tsnixcache/store"
 )
 
@@ -124,6 +125,8 @@ type Config struct {
 	// chroot prefix when serving a separate store.
 	StoreRoot string
 	ImportFn  ImporterFunc
+	// Uploads must be the one the importer behind ImportFn uses; nil makes a new one.
+	Uploads *niximport.Uploads
 	// ImportConcurrency bounds how many imports run at once; <=0 means unlimited.
 	ImportConcurrency int
 	// MaxNarSize bounds decoded NAR bytes; zero uses the request-size default.
@@ -139,6 +142,7 @@ type Server struct {
 	serveCompression string
 	signer           Signer
 	importFn         ImporterFunc
+	uploads          *niximport.Uploads
 	maxNarSize       uint64
 
 	importSem chan struct{}
@@ -211,6 +215,7 @@ func New(cfg Config) (*Server, error) {
 		serveCompression: cfg.ServeCompression,
 		signer:           cfg.Signer,
 		importFn:         cfg.ImportFn,
+		uploads:          cfg.Uploads,
 		maxNarSize:       cfg.MaxNarSize,
 		registry:         reg,
 		storeDir:         physStoreDir,
@@ -225,6 +230,10 @@ func New(cfg Config) (*Server, error) {
 		zstdCloseDone:    make(chan struct{}),
 		narWriteTimeout:  60 * time.Second,
 		startTime:        time.Now(),
+	}
+
+	if srv.uploads == nil {
+		srv.uploads = new(niximport.Uploads)
 	}
 
 	if cfg.ImportConcurrency > 0 {
@@ -460,7 +469,7 @@ func (srv *Server) SweepSpool(maxIdle time.Duration) int {
 
 		path := filepath.Join(srv.spoolDir, ent.Name())
 
-		rmErr := os.Remove(path)
+		rmErr := srv.uploads.Remove(path)
 		if rmErr != nil {
 			slog.Warn("spool sweep: remove", "file", path, "err", rmErr)
 
@@ -998,7 +1007,7 @@ func (srv *Server) handlePutNar(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err = os.Rename(tmpName, dest)
+	err = srv.uploads.Add(dest, func() error { return os.Rename(tmpName, dest) })
 	if err != nil {
 		os.Remove(tmpName) // #nosec G104 -- cleanup in error path
 		srv.pushErrors.WithLabelValues("nar_body").Inc()

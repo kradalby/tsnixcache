@@ -82,6 +82,15 @@ in
       "curl -sf http://localhost:5000/metrics | grep -Fx 'tsnixcache_import_fail_total 0'"
     )
 
+    # Paths with the same content share one uploaded file. nix retries only the
+    # narinfo, so an import that removes the file fails all the other paths.
+    pusher.succeed("for i in $(seq 8); do echo same > /tmp/same-$i; done")
+    same = pusher.succeed("nix-store --add /tmp/same-*").split()
+    assert len(set(same)) == 8, same
+    pusher.succeed(f"nix copy --to 'http://server:5000?compression=zstd' {' '.join(same)} 2>&1")
+    server.succeed(f"nix-store --verify-path {' '.join(same)}")
+    server.succeed("test -z \"$(find /var/cache/tsnixcache/spool -maxdepth 1 -name '*.nar*')\"")
+
     # Consumer fetches the pushed path.
     consumer.succeed(
       "nix-store --realise ${pkgs.hello} --substituters http://server:5000 2>&1"

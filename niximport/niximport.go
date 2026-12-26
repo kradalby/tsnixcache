@@ -53,12 +53,13 @@ const (
 
 // Importer imports NAR files into a nix store.
 type Importer struct {
-	SpoolDir    string // directory where PUT /nar/{name} spooled files
-	GCRootDir   string // /nix/var/nix/gcroots/tsnixcache or similar
-	StoreDir    string // logical store dir store paths must live in; "" = /nix/store
-	NixStoreURI string // passed to --store; "" or "auto" = system daemon
-	UseExternal bool   // use external compression binaries if available
-	MaxNarSize  uint64 // maximum decoded bytes; zero uses DefaultMaxNarSize
+	SpoolDir    string   // directory where PUT /nar/{name} spooled files
+	GCRootDir   string   // /nix/var/nix/gcroots/tsnixcache or similar
+	StoreDir    string   // logical store dir store paths must live in; "" = /nix/store
+	NixStoreURI string   // passed to --store; "" or "auto" = system daemon
+	UseExternal bool     // use external compression binaries if available
+	MaxNarSize  uint64   // maximum decoded bytes; zero uses DefaultMaxNarSize
+	Uploads     *Uploads // shared with the server that spools; nil drops the file after one import
 }
 
 // Import verifies the spool, then streams the same descriptor into Nix.
@@ -101,14 +102,14 @@ func (imp *Importer) Import(ctx context.Context, ni *narinfo.NarInfo) error {
 	// is writing, or a file that was never a spooled NAR at all.
 	verified, err := imp.verify(ctx, f, ni)
 	if err != nil {
-		dropSpool(spoolPath, verified)
+		imp.Uploads.finish(spoolPath, verified, false)
 
 		return err
 	}
 
 	lock, err := imp.lockGCRoot(ctx, ni.StorePath)
 	if err != nil {
-		dropSpool(spoolPath, verified)
+		imp.Uploads.finish(spoolPath, verified, false)
 
 		return err
 	}
@@ -123,7 +124,7 @@ func (imp *Importer) Import(ctx context.Context, ni *narinfo.NarInfo) error {
 	// path that does not exist yet is harmless — nix ignores dangling roots.
 	createdRoot, err := imp.addGCRoot(ni.StorePath)
 	if err != nil {
-		dropSpool(spoolPath, verified)
+		imp.Uploads.finish(spoolPath, verified, false)
 
 		return err
 	}
@@ -140,7 +141,7 @@ func (imp *Importer) Import(ctx context.Context, ni *narinfo.NarInfo) error {
 			err = errors.Join(err, removeErr)
 		}
 
-		dropSpool(spoolPath, verified)
+		imp.Uploads.finish(spoolPath, verified, false)
 
 		return err
 	}
@@ -148,7 +149,7 @@ func (imp *Importer) Import(ctx context.Context, ni *narinfo.NarInfo) error {
 	// Retention starts when import completes, while pruning is still excluded.
 	_, err = imp.addGCRoot(ni.StorePath)
 	if err != nil {
-		dropSpool(spoolPath, verified)
+		imp.Uploads.finish(spoolPath, verified, false)
 
 		return err
 	}
@@ -158,7 +159,7 @@ func (imp *Importer) Import(ctx context.Context, ni *narinfo.NarInfo) error {
 	// Clean up spool file. Same guard as the failure paths: a concurrent PUT of
 	// the same NAR may already be rewriting this path, and a successful import
 	// has no more right to unlink that half-written body than a failed one.
-	dropSpool(spoolPath, verified)
+	imp.Uploads.finish(spoolPath, verified, true)
 
 	return nil
 }
