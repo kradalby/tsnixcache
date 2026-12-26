@@ -52,7 +52,11 @@
 
         # Don't auto-start: the test writes the auth key first, then starts it.
         systemd.services.tsnixcache.wantedBy = lib.mkForce [ ];
-        systemd.services.tsnixcache.environment.TS_NO_LOGS_NO_SUPPORT = "1";
+        systemd.services.tsnixcache.environment = {
+          TS_NO_LOGS_NO_SUPPORT = "1";
+          # Runs the patched loss recovery, see docs/configuration.md.
+          TS_NETSTACK_ENABLE_RACK = "true";
+        };
       };
 
     pusher = { config, pkgs, ... }: {
