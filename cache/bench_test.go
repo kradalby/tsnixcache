@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -270,7 +271,7 @@ func quietCacheBench(b *testing.B) {
 func evictionBenchServer(tb testing.TB, count int) *Server {
 	tb.Helper()
 	dir := tb.TempDir()
-	srv := &Server{zstdCacheDir: dir, zstdCache: make(map[string]*zstdEntry), zstdCacheLimit: zstdCacheMaxBytes, zstdFailed: make(map[string]*zstdEntry)}
+	srv := &Server{zstdCacheDir: dir, zstdCache: make(map[string]*zstdEntry), zstdCacheLimit: zstdCacheMaxBytes, zstdAvail: func() uint64 { return math.MaxUint64 }, zstdFailed: make(map[string]*zstdEntry)}
 
 	size := uint64(zstdCacheMaxBytes) / uint64(count/2) // #nosec G115 -- positive benchmark fixture count.
 	for i := range count {

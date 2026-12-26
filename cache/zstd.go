@@ -341,8 +341,13 @@ func (w *zstdWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// reserveZstd charges e for more bytes, evicting idle copies to make room. Free
+// disk space counts too: the cache never holds more than it leaves free, so that
+// uploads to the same spool still fit.
 func (srv *Server) reserveZstd(e *zstdEntry, more uint64) error {
 	for {
+		limit := min(srv.zstdCacheLimit, srv.zstdAvail())
+
 		srv.zstdCacheMu.Lock()
 		if srv.zstdClosed {
 			srv.zstdCacheMu.Unlock()
@@ -350,7 +355,7 @@ func (srv *Server) reserveZstd(e *zstdEntry, more uint64) error {
 			return errCacheClosed
 		}
 
-		if more <= srv.zstdCacheLimit && srv.zstdCacheBytes <= srv.zstdCacheLimit-more {
+		if more <= limit && srv.zstdCacheBytes <= limit-more {
 			srv.zstdCacheBytes += more
 			e.charged += more
 			srv.zstdCacheMu.Unlock()

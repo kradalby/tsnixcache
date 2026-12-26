@@ -56,7 +56,7 @@ func newServeCmd() *ff.Command {
 	storeDir := fs.StringLong("store-dir", "/nix/store", "path to Nix store directory")
 	signKeyFile := fs.StringLong("sign-key-file", "", "path to signing key file (optional)")
 	priority := fs.IntLong("priority", 30, "cache priority (lower = higher precedence)")
-	spoolDir := fs.StringLong("spool-dir", defaultSpoolDir, "directory for spooled NAR files")
+	spoolDir := fs.StringLong("spool-dir", defaultSpoolDir, "directory for uploads and up to 50 GiB of compressed NARs")
 	gcRootDir := fs.StringLong("gcroot-dir", "/nix/var/nix/gcroots/tsnixcache", "directory for GC root symlinks")
 	serveCompression := fs.StringLong("serve-compression", compressionNone, "compression for served NARs (none or zstd)")
 	nixStoreURI := fs.StringLong("nix-store-uri", "auto", "store URI passed to nix's own --store (auto = system daemon)")
