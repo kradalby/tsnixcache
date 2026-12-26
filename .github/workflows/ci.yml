@@ -15,6 +15,3 @@ jobs:
       contents: read
       actions: read
       id-token: write
-    with:
-      # test.yml covers arm and Mac: without KVM, the VM tests take too long on arm.
-      systems: x86_64-linux

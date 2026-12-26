@@ -33,11 +33,11 @@ nix run .#generate
 | ------------------------------------------ | ------------------------------------------------------------------------------------------- |
 | `prek run --all-files`                     | Formatting, lint, tests, generated files, and hashes                                        |
 | `nix build .#nativeChecks`                 | Host build, race tests, lint, formatting, generation, duration, and hook checks without VMs |
-| `nix flake check`                          | Full checks, including NixOS VMs on Linux; requires KVM                                     |
+| `nix flake check`                          | Full checks, including NixOS VMs on x86 Linux; requires KVM                                 |
 | `nix flake check --all-systems --no-build` | Evaluation for every supported platform                                                     |
 | `nix run .#coverage`                       | Go statement coverage                                                                       |
 | Garnix                                     | x86 Linux packages and NixOS VMs                                                            |
-| GitHub Actions                             | Native ARM Linux and Darwin checks; Darwin module and lifecycle tests                       |
+| GitHub Actions                             | Every flake output, VMs on x86 only; the Darwin hook and watcher lifecycle                  |
 
 Changes to `.tack/pins.lock.json` also trigger native checks. Fuzz targets and benchmarks
 supplement deterministic ownership, cancellation, and lifecycle regressions.
