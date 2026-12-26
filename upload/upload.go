@@ -321,8 +321,8 @@ func storePaths(ctx context.Context, roots []string) ([]string, error) {
 		return nil, err
 	}
 
-	// Without operands, the next query would be about the flake in the working directory.
-	if len(metas) == 0 {
+	// Nix takes no operand, or an empty one, for the flake in the working directory.
+	if len(metas) == 0 || slices.ContainsFunc(metas, func(m pathMeta) bool { return m.Path == "" }) {
 		return nil, errNoStorePath
 	}
 

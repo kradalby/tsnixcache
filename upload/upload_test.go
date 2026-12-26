@@ -1087,6 +1087,18 @@ func TestClosureKeepsRootWhenItsLinkMoves(t *testing.T) {
 	}
 }
 
+// Nix would answer the second query about the flake in the working directory.
+func TestStorePathsRejectsNoPath(t *testing.T) {
+	for _, answer := range []string{`[]`, `[null]`, `[{"path":"/nix/store/a"},null]`} {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "nix"), []byte("#!/bin/sh\necho '"+answer+"'\n"), 0o700)) // #nosec G306 -- must be executable
+		t.Setenv("PATH", dir)
+
+		_, err := storePaths(t.Context(), []string{"a"})
+		require.ErrorIs(t, err, errNoStorePath, answer)
+	}
+}
+
 // Only what was answered before the failure may be skipped.
 func TestSkippableKeepsAnswersBeforeFailure(t *testing.T) {
 	metas := []pathMeta{{Path: "a"}, {Path: "b", References: []string{"dep"}}, {Path: "c"}, {Path: "dep"}}
