@@ -322,16 +322,13 @@
               });
           formatting = kn.goFormat common;
         }
-        // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+        # x86_64-linux only: GitHub's arm runners have no KVM.
+        // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
           github-actions-lifecycle = pkgs.testers.nixosTest (
             import ./nix/tests/github-actions-lifecycle.nix {
               inherit pkgs tsnixcache tsnixcacheModule;
             }
           );
-          # NixOS VM tests: guest closures are Linux-only, so on darwin these
-          # would ask for a full aarch64-linux system plus apple-virt and make
-          # `nix flake check` unusable on the platform the darwin module ships
-          # for.
           observability = pkgs.testers.nixosTest (
             import ./nix/tests/observability.nix {
               inherit
