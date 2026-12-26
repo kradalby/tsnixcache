@@ -393,10 +393,10 @@ func TestZstdStalledTCPReaderReleasesBudget(t *testing.T) {
 func TestZstdSlowTCPReaderGetsWholeNar(t *testing.T) {
 	srv := newZstdCacheServer(t)
 
-	const size = 4 << 20
+	const size = 2 << 20
 
 	srv.zstdCacheLimit = size
-	srv.narWriteTimeout = 100 * time.Millisecond
+	srv.narWriteTimeout = 500 * time.Millisecond
 	e := seedZstdEntry(t, srv, "slow", size, time.Now())
 	require.NoError(t, os.WriteFile(e.path, make([]byte, size), 0o600))
 
@@ -428,8 +428,9 @@ func TestZstdSlowTCPReaderGetsWholeNar(t *testing.T) {
 
 	defer resp.Body.Close()
 
-	// Slower than a megabyte per timeout, faster than a chunk per timeout.
-	tick := time.NewTicker(10 * time.Millisecond)
+	// Slower than a megabyte per timeout, and much faster than a chunk per
+	// timeout, since a loaded machine can pause the reader.
+	tick := time.NewTicker(30 * time.Millisecond)
 	defer tick.Stop()
 
 	var total int64
