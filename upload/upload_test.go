@@ -873,6 +873,20 @@ func TestRunGraphOutcomes(t *testing.T) {
 	}
 }
 
+// fakeNix follows symlinks like nix does, and then points the first operand at
+// $FAKE_MOVE, if set, as a build that ends at that moment would.
+const fakeNix = `#!/bin/sh
+shift
+if [ "$1" = -r ]; then
+	exec cat "$FAKE_CLOSURE"
+fi
+for p; do
+	while [ -L "$p" ]; do p=$(readlink "$p"); done
+	echo "$p"
+done
+[ -z "$FAKE_MOVE" ] || ln -sf "$FAKE_MOVE" "$1"
+`
+
 // fakeClosure puts a nix on PATH that answers path-info with metas.
 func fakeClosure(t *testing.T, metas []pathMeta) {
 	t.Helper()
@@ -884,7 +898,7 @@ func fakeClosure(t *testing.T, metas []pathMeta) {
 	closure := filepath.Join(dir, "closure.json")
 	require.NoError(t, os.WriteFile(closure, blob, 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "nix"),
-		[]byte("#!/bin/sh\nexec cat \"$FAKE_CLOSURE\"\n"), 0o700)) // #nosec G306 -- must be executable
+		[]byte(fakeNix), 0o700)) // #nosec G306 -- must be executable
 	t.Setenv("FAKE_CLOSURE", closure)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
@@ -958,7 +972,7 @@ func TestClosureAsksOnlyWhatItNeeds(t *testing.T) {
 			}
 
 			fakeClosure(t, metas)
-			require.NoError(t, os.Symlink(top, full("link")))
+			require.NoError(t, os.Symlink(full(top), full("link")))
 			require.NoError(t, os.Symlink(full("link"), full("result")))
 
 			roots := make([]string, 0, len(tt.roots))
@@ -1005,6 +1019,38 @@ func TestClosureAsksOnlyWhatItNeeds(t *testing.T) {
 			require.Equal(t, map[string]int{top: 1, top2: 1, mid: 1, lib: 1, libc: 1, low: 1}, reported)
 		})
 	}
+}
+
+// The link pointed at built when nix read it, so built is what was asked for.
+func TestClosureKeepsRootWhenItsLinkMoves(t *testing.T) {
+	dir := t.TempDir()
+	built, dep, link := filepath.Join(dir, "built"), filepath.Join(dir, "dep"), filepath.Join(dir, "result")
+
+	require.NoError(t, os.WriteFile(built, nil, 0o600))
+	require.NoError(t, os.WriteFile(dep, nil, 0o600))
+	require.NoError(t, os.Symlink(built, link))
+	fakeClosure(t, []pathMeta{
+		{Path: built, NarHash: testNarHash, References: []string{dep}},
+		{Path: dep, NarHash: testNarHash},
+	})
+	t.Setenv("FAKE_MOVE", dep)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+
+		if r.Method == http.MethodHead && r.URL.Path != "/dep.narinfo" {
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	_, sum, err := Closure(t.Context(), server.URL, []string{link}, Options{Attempts: 1})
+	require.NoError(t, err)
+	require.Equal(t, 1, sum.Uploaded)
+
+	target, err := os.Readlink(link)
+	require.NoError(t, err)
+	require.Equal(t, dep, target)
 }
 
 // Only what was answered before the failure may be skipped.
@@ -1361,7 +1407,7 @@ func TestResolveClosureReportsNixStderr(t *testing.T) {
 		t.Fatalf("write payload: %v", err)
 	}
 
-	_, gone, err := resolveClosure(t.Context(), []string{outside})
+	_, _, gone, err := resolveClosure(t.Context(), []string{outside})
 	if err == nil {
 		t.Fatal("expected an error: the path is not in the store")
 	}

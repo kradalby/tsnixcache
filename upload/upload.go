@@ -113,7 +113,7 @@ type Options struct {
 func Closure(ctx context.Context, targetURL string, roots []string, opts Options) ([]Stats, Summary, error) {
 	u := newUploader(targetURL, opts)
 
-	metas, gone, err := resolveClosure(ctx, roots)
+	metas, tops, gone, err := resolveClosure(ctx, roots)
 	if err != nil {
 		return nil, Summary{}, err
 	}
@@ -130,9 +130,7 @@ func Closure(ctx context.Context, targetURL string, roots []string, opts Options
 		}
 	}
 
-	// Those gone from the store have nothing to ask for.
-	live := slices.DeleteFunc(slices.Clone(roots), func(r string) bool { return slices.Contains(gone, r) })
-	skip := u.skippable(ctx, buildGraph(metas), live)
+	skip := u.skippable(ctx, buildGraph(metas), tops)
 
 	var needed []pathMeta
 
@@ -259,8 +257,8 @@ type pathMeta struct {
 	Deriver    string   `json:"deriver"`
 }
 
-// resolveClosure returns the full closure of roots, plus the roots that are gone
-// from the store.
+// resolveClosure returns the full closure of roots, the store paths that roots
+// name, and the roots that are gone from the store.
 //
 // One unresolvable root fails the whole `nix path-info` invocation — it exits
 // non-zero having written no JSON at all, so the other roots resolve to nothing.
@@ -268,27 +266,43 @@ type pathMeta struct {
 // retry queue, and from then on every poll containing it loses the up-to-199
 // healthy paths behind it. So on failure, retry once without the roots that no
 // longer exist; anything still failing is nix's own problem to report.
-func resolveClosure(ctx context.Context, roots []string) ([]pathMeta, []string, error) {
-	metas, err := pathInfo(ctx, roots)
+func resolveClosure(ctx context.Context, roots []string) ([]pathMeta, []string, []string, error) {
+	metas, tops, err := queryClosure(ctx, roots)
 	if err == nil {
-		return metas, nil, nil
+		return metas, tops, nil, nil
 	}
 
 	live, gone := splitGone(roots)
 	if len(gone) == 0 {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	if len(live) == 0 {
-		return nil, gone, nil
+		return nil, nil, gone, nil
 	}
 
-	metas, err = pathInfo(ctx, live)
+	metas, tops, err = queryClosure(ctx, live)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	return metas, tops, gone, nil
+}
+
+// queryClosure returns the closure of roots and the store paths that roots name.
+// A root can be a symlink that a build moves at any time, so nix follows it once
+// and everything after that uses the answer.
+func queryClosure(ctx context.Context, roots []string) ([]pathMeta, []string, error) {
+	out, err := nixPathInfo(ctx, roots...)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	return metas, gone, nil
+	tops := strings.Fields(string(out))
+
+	metas, err := pathInfo(ctx, tops)
+
+	return metas, tops, err
 }
 
 // splitGone partitions roots into those still present in the store and those
@@ -318,14 +332,10 @@ func splitGone(roots []string) ([]string, []string) {
 	return live, gone
 }
 
-// pathInfo runs `nix path-info -r --json` over roots. nix has emitted both an
-// object keyed by path and an array of objects across versions, so we accept
-// either.
-func pathInfo(ctx context.Context, roots []string) ([]pathMeta, error) {
-	args := append([]string{"path-info", "-r", "--json"}, roots...)
-
+// nixPathInfo returns what `nix path-info` prints for args.
+func nixPathInfo(ctx context.Context, args ...string) ([]byte, error) {
 	// #nosec G204 -- nix is a fixed binary; args are store paths from the caller.
-	cmd := exec.CommandContext(ctx, "nix", args...)
+	cmd := exec.CommandContext(ctx, "nix", append([]string{"path-info"}, args...)...)
 
 	var stderr bytes.Buffer
 
@@ -337,6 +347,18 @@ func pathInfo(ctx context.Context, roots []string) ([]pathMeta, error) {
 		// what actually went wrong — a store path that does not exist, or the hint
 		// to pass --extra-experimental-features nix-command — is on stderr.
 		return nil, fmt.Errorf("upload: nix path-info: %w\n%s", err, strings.TrimSpace(stderr.String()))
+	}
+
+	return out, nil
+}
+
+// pathInfo runs `nix path-info -r --json` over roots. nix has emitted both an
+// object keyed by path and an array of objects across versions, so we accept
+// either.
+func pathInfo(ctx context.Context, roots []string) ([]pathMeta, error) {
+	out, err := nixPathInfo(ctx, append([]string{"-r", "--json"}, roots...)...)
+	if err != nil {
+		return nil, err
 	}
 
 	var asMap map[string]pathMeta
@@ -538,12 +560,13 @@ func (u *uploader) skippable(ctx context.Context, g *graph, roots []string) map[
 	}
 
 	for _, root := range roots {
-		if p, ok := g.resolve(root); ok {
-			ask(p)
+		if _, ok := g.byPath[root]; ok {
+			ask(root)
 
 			continue
 		}
 
+		// Never expected, but a root that is not asked for must not pass as skipped.
 		for p := range g.byPath {
 			ask(p)
 		}
@@ -579,41 +602,6 @@ func (u *uploader) skippable(ctx context.Context, g *graph, roots []string) map[
 	}
 
 	return skip
-}
-
-// resolve returns the closure member that nix takes root for: the first store path
-// on the way through its symlinks, also when root points inside one.
-func (g *graph) resolve(root string) (string, bool) {
-	if _, ok := g.byPath[root]; ok {
-		return root, true
-	}
-
-	p, err := filepath.Abs(root)
-	if err != nil {
-		return "", false
-	}
-
-	// The same limit as Linux has, against loops.
-	for range 40 {
-		for dir := p; dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
-			if _, ok := g.byPath[dir]; ok {
-				return dir, true
-			}
-		}
-
-		target, err := os.Readlink(p)
-		if err != nil {
-			return "", false
-		}
-
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(filepath.Dir(p), target)
-		}
-
-		p = filepath.Clean(target)
-	}
-
-	return "", false
 }
 
 // headAll asks for all paths at once and stops at the first failure.
