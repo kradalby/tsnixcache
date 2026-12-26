@@ -45,7 +45,7 @@ in
     };
 
     postBuildHook = {
-      enable = lib.mkEnableOption "auto-push built paths via nix post-build-hook (exact, recommended)";
+      enable = lib.mkEnableOption "auto-push built paths via nix post-build-hook (each build waits for its push)";
 
       to = lib.mkOption {
         type = lib.types.str;
@@ -64,12 +64,12 @@ in
     };
 
     watch = {
-      enable = lib.mkEnableOption "tsnixcache watch daemon (fallback auto-push for non-built paths)";
+      enable = lib.mkEnableOption "tsnixcache watch daemon (auto-push built paths in the background, with durable retries)";
 
       to = lib.mkOption {
         type = lib.types.str;
         default = "http://tsnixcache";
-        description = "URL to push new store paths to.";
+        description = "URL to push newly built store paths to.";
       };
 
       db = lib.mkOption {
@@ -129,7 +129,7 @@ in
     ];
 
     systemd.services.tsnixcache-watch = lib.mkIf cfg.watch.enable {
-      description = "tsnixcache watch — auto-push new Nix store paths";
+      description = "tsnixcache watch — auto-push newly built Nix store paths";
       wantedBy = [ "multi-user.target" ];
       after = [
         "network.target"

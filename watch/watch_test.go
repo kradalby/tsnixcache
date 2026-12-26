@@ -30,6 +30,7 @@ import (
 )
 
 // openTestDB creates an in-memory SQLite DB with the minimal ValidPaths schema.
+// Unlike in Nix, a path counts as built unless the test says otherwise.
 func openTestDB(t *testing.T) *sql.DB {
 	t.Helper()
 
@@ -39,9 +40,12 @@ func openTestDB(t *testing.T) *sql.DB {
 	}
 
 	_, err = db.ExecContext(context.Background(), `CREATE TABLE ValidPaths (
-		id      INTEGER PRIMARY KEY AUTOINCREMENT,
-		path    TEXT NOT NULL UNIQUE,
-		narSize INTEGER
+		id       INTEGER PRIMARY KEY AUTOINCREMENT,
+		path     TEXT NOT NULL UNIQUE,
+		narSize  INTEGER,
+		deriver  TEXT,
+		ultimate INTEGER DEFAULT 1,
+		sigs     TEXT
 	)`)
 	if err != nil {
 		db.Close() // #nosec G104 -- closing on error path; original error is primary
@@ -97,9 +101,12 @@ func openTestFileDBContext(ctx context.Context, t *testing.T) (*sql.DB, string) 
 	}
 
 	_, err = db.ExecContext(ctx, `CREATE TABLE ValidPaths (
-		id      INTEGER PRIMARY KEY AUTOINCREMENT,
-		path    TEXT NOT NULL UNIQUE,
-		narSize INTEGER
+		id       INTEGER PRIMARY KEY AUTOINCREMENT,
+		path     TEXT NOT NULL UNIQUE,
+		narSize  INTEGER,
+		deriver  TEXT,
+		ultimate INTEGER DEFAULT 1,
+		sigs     TEXT
 	)`)
 	if err != nil {
 		db.Close() // #nosec G104 -- closing on error path; original error is primary
@@ -149,6 +156,41 @@ func TestNewValidPaths_SinceID(t *testing.T) {
 
 	if maxID != 3 {
 		t.Errorf("expected maxID=3, got %d", maxID)
+	}
+}
+
+func TestNewValidPaths_Built(t *testing.T) {
+	const drv = "x.drv"
+
+	db := openTestDB(t)
+
+	// The columns as Nix writes them for each way a path can arrive.
+	tests := []struct {
+		name                    string
+		deriver, ultimate, sigs any
+		want                    bool
+	}{
+		{name: "built here", deriver: drv, ultimate: 1, want: true},
+		{name: "built here and signed", deriver: drv, ultimate: 1, sigs: "host:sig", want: true},
+		{name: "remote builder", deriver: drv, want: true},
+		{name: "remote builder, empty strings", deriver: drv, ultimate: 0, sigs: "", want: true},
+		{name: "downloaded", deriver: drv, sigs: "cache.nixos.org-1:sig"},
+		{name: "downloaded without deriver", sigs: "cache.nixos.org-1:sig"},
+		{name: "derivation or source"},
+		{name: "derivation, empty deriver", deriver: ""},
+	}
+	for _, tt := range tests {
+		_, err := db.ExecContext(t.Context(), `INSERT INTO ValidPaths (path, deriver, ultimate, sigs) VALUES (?, ?, ?, ?)`,
+			tt.name, tt.deriver, tt.ultimate, tt.sigs)
+		require.NoError(t, err)
+	}
+
+	paths, _, err := NewValidPaths(t.Context(), db, 0)
+	require.NoError(t, err)
+	require.Len(t, paths, len(tests))
+
+	for i, tt := range tests {
+		require.Equal(t, tt.want, paths[i].Built, tt.name)
 	}
 }
 

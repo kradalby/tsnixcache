@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Kristoffer Dalby
 # SPDX-License-Identifier: EUPL-1.2
 
-# Auto-push via the watch daemon only (fallback for non-built paths).
+# Auto-push via the watch daemon only.
 {
   pkgs,
   tsnixcache,
@@ -38,9 +38,12 @@ in
         pkgs.sqlite
         pkgs.python3
       ];
+      system.extraDependencies = common.buildInputs;
       nix.settings = {
         trusted-users = [ "root" ];
         experimental-features = [ "nix-command" ];
+        # Nested VM cannot set up the build sandbox; build against the real store.
+        sandbox = false;
       };
       services.tsnixcache-client = {
         enable = true;
@@ -76,16 +79,26 @@ in
       timeout=60,
     )
 
-    # nix-store --add does not trigger a build, so only the watcher catches it.
-    p = client.succeed("echo tsnixcache-watch-test > /tmp/wf && nix-store --add /tmp/wf").strip()
-    hashpart = p.split("/")[-1][:32]
+    def build(prefix, count):
+        return client.succeed(
+            f"nix-build --no-out-link ${common.buildMany} --argstr prefix {prefix} --arg count {count} 2>/dev/null"
+        ).splitlines()
 
-    # The watcher detects the new path and pushes it asynchronously.
-    server.wait_until_succeeds(f"curl -sf http://localhost:5000/{hashpart}.narinfo", timeout=60)
+    def digest(path):
+        return path.rsplit("/", 1)[-1][:32]
+
+    # Nobody built this one. It is registered first, so once the build below
+    # arrives, the watcher has already passed it.
+    added = client.succeed("echo tsnixcache-watch-test > /tmp/wf && nix-store --add /tmp/wf").strip()
+    built, = build("first", 1)
+    drv = client.succeed(f"nix-store --query --deriver {built}").strip()
+
+    server.wait_until_succeeds(f"curl -sf http://localhost:5000/{digest(built)}.narinfo", timeout=60)
+    for path in [added, drv]:
+        server.fail(f"curl -sf http://localhost:5000/{digest(path)}.narinfo")
     # Persist more registrations than the discovery batch while the cache is offline.
     server.succeed("systemctl stop tsnixcache")
-    client.succeed("mkdir /tmp/offline; for n in $(seq 1 520); do echo offline-$n > /tmp/offline/$n; done")
-    paths = client.succeed("nix-store --add /tmp/offline/*").splitlines()
+    paths = build("offline", 520)
     assert len(paths) == 520
     state = client.succeed("find -H /var/lib/tsnixcache-watch -name '*.sqlite'").strip()
     assert len(state.splitlines()) == 1, state
@@ -119,8 +132,7 @@ in
     server.wait_for_open_port(5000)
     pending(0, timeout=600)
     for path in paths:
-        digest = path.rsplit("/", 1)[-1][:32]
-        server.succeed(f"curl -fsS http://localhost:5000/{digest}.narinfo > /dev/null")
+        server.succeed(f"curl -fsS http://localhost:5000/{digest(path)}.narinfo > /dev/null")
     client.succeed("systemctl stop tsnixcache-watch")
     assert client.succeed("systemctl show -p Result --value tsnixcache-watch").strip() == "success"
 
@@ -146,8 +158,7 @@ in
 
     server.succeed("systemctl stop tsnixcache")
     wait, pidfile = session("watch-failed-drain")
-    client.succeed("mkdir /tmp/late; for n in $(seq 1 10); do echo late-$n >/tmp/late/$n; done")
-    late = client.succeed("nix-store --add /tmp/late/*").splitlines()
+    late = build("late", 10)
     assert len(late) == 10
     pending(10)
     client.fail(wait + " --stop")
@@ -170,18 +181,15 @@ in
     assert status["state"] == "completed", status
     pending(0)
     for path in late:
-        digest = path.rsplit("/", 1)[-1][:32]
-        server.succeed(f"curl -fsS http://localhost:5000/{digest}.narinfo")
+        server.succeed(f"curl -fsS http://localhost:5000/{digest(path)}.narinfo")
 
     # Hold the ordinary metadata call after one discovery page. Stop must cancel it
     # and discover every remaining page through the captured boundary.
     client.succeed("install -d -m 700 /run/watch-final-gate; mkfifo /run/watch-final-gate/gate; touch /run/watch-final-gate/armed")
     wait, pidfile = session("watch-multipage-drain", gated=True)
-    client.succeed("mkdir /tmp/final; for n in $(seq 1 10); do echo final-$n >/tmp/final/$n; done")
-    final_paths = client.succeed("nix-store --add /tmp/final/*").splitlines()
+    final_paths = build("final", 10)
     assert len(final_paths) == 10
     client.wait_until_succeeds("test -f /run/watch-final-gate/entered")
-    pending(2)
     cursor = int(client.succeed("sqlite3 -readonly " + shlex.quote(state) + " 'select cursor from checkpoint'").strip())
     maximum = int(client.succeed("sqlite3 -readonly /nix/var/nix/db/db.sqlite 'select max(id) from ValidPaths'").strip())
     assert cursor < maximum, (cursor, maximum)
@@ -191,7 +199,6 @@ in
     assert status["state"] == "completed" and status["progress"]["pending"] == 0, status
     pending(0)
     for path in final_paths:
-        digest = path.rsplit("/", 1)[-1][:32]
-        server.succeed(f"curl -fsS http://localhost:5000/{digest}.narinfo > /dev/null")
+        server.succeed(f"curl -fsS http://localhost:5000/{digest(path)}.narinfo > /dev/null")
   '';
 }

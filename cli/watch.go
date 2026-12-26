@@ -56,7 +56,7 @@ func newWatchCmd() *ff.Command {
 	return &ff.Command{
 		Name:      "watch",
 		Usage:     "tsnixcache watch --to <url> [--db <db>] [--store-dir <dir>]",
-		ShortHelp: "Watch the Nix store for new paths and push them to a remote cache.",
+		ShortHelp: "Watch the Nix store and push newly built paths to a remote cache.",
 		Flags:     fs,
 		Exec: func(ctx context.Context, args []string) (retErr error) {
 			ctx, cancel := context.WithCancel(ctx)

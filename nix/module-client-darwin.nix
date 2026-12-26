@@ -71,12 +71,12 @@ in
     };
 
     watch = {
-      enable = lib.mkEnableOption "tsnixcache watch daemon (fallback auto-push; off by default to save battery)";
+      enable = lib.mkEnableOption "tsnixcache watch daemon (auto-push built paths in the background, with durable retries)";
 
       to = lib.mkOption {
         type = lib.types.str;
         default = "http://tsnixcache";
-        description = "URL to push new store paths to.";
+        description = "URL to push newly built store paths to.";
       };
 
       db = lib.mkOption {

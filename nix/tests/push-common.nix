@@ -39,10 +39,22 @@ rec {
     }
   '';
 
+  # Many small builds: nix-build buildMany --argstr prefix x --arg count 10
+  buildMany = pkgs.writeText "many.nix" ''
+    { prefix, count }:
+    builtins.genList (n: derivation {
+      name = "''${prefix}-''${toString n}";
+      system = builtins.currentSystem;
+      builder = "${builder}/bin/busybox";
+      args = [ "sh" "-c" "echo ''${prefix}-''${toString n} > $out" ];
+    }) count
+  '';
+
   # Store paths the client must hold so the builds above run offline.
   buildInputs = [
     buildExpr
     selfRefExpr
+    buildMany
     builder
   ];
 

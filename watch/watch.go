@@ -1,8 +1,8 @@
 // Copyright (c) 2026 Kristoffer Dalby
 // SPDX-License-Identifier: EUPL-1.2
 
-// Package watch polls the Nix database for new paths,
-// then uploads them to a remote cache.
+// Package watch follows the Nix database and uploads newly built paths to a
+// remote cache.
 package watch
 
 import (
@@ -271,7 +271,14 @@ type ValidPath struct {
 	ID      int64
 	Path    string
 	NarSize int64
+	// Built is false for what a cache already had, and for derivations and sources.
+	Built bool
 }
+
+// builtPath matches build outputs. Nix sets ultimate only for builds on this
+// machine. An output copied back from a remote builder has a deriver and, unlike
+// a download, no signature.
+const builtPath = `(COALESCE(ultimate, 0) = 1 OR (COALESCE(deriver, '') != '' AND COALESCE(sigs, '') = ''))`
 
 // NewValidPaths queries ValidPaths for rows with id > sinceID, returning the
 // paths and the highest id seen (or sinceID if no rows were found). At most
@@ -286,7 +293,8 @@ func newValidPaths(ctx context.Context, db *sql.DB, sinceID, throughID int64, li
 
 	rows, err := db.QueryContext(
 		ctx,
-		`SELECT id, path, COALESCE(narSize, 0) FROM ValidPaths WHERE id > ? AND id <= ? ORDER BY id ASC LIMIT ?`,
+		`SELECT id, path, COALESCE(narSize, 0), `+builtPath+`
+		FROM ValidPaths WHERE id > ? AND id <= ? ORDER BY id ASC LIMIT ?`,
 		sinceID, throughID, limit,
 	)
 	if err != nil {
@@ -299,7 +307,7 @@ func newValidPaths(ctx context.Context, db *sql.DB, sinceID, throughID int64, li
 	for rows.Next() {
 		var vp ValidPath
 
-		err = rows.Scan(&vp.ID, &vp.Path, &vp.NarSize)
+		err = rows.Scan(&vp.ID, &vp.Path, &vp.NarSize, &vp.Built)
 		if err != nil {
 			return nil, sinceID, fmt.Errorf("watch: scan ValidPaths: %w", err)
 		}

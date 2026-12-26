@@ -78,8 +78,8 @@ wait_narinfo() { # $1 = 32-char hash
   >"${SESSION_DIR}/watch.log" 2>&1 &
 WATCH_PID=$!
 SESSION="$("${BIN}" wait-for --pid-file "${SESSION_DIR}/watch.pid" --ready --timeout 60s)"
-printf '%s\n' "tsnixcache-darwin-watch-test-${SESSION_DIR}" >"${SESSION_DIR}/wf"
-WPATH="$(nix-store --add "${SESSION_DIR}/wf")"
+WPATH="$(nix-build --no-out-link -E \
+  "derivation { name = \"darwinwatch-${SESSION_DIR##*/}\"; system = builtins.currentSystem; builder = \"/bin/bash\"; args = [ \"-c\" \"echo built > \$out\" ]; }")"
 if wait_narinfo "$(basename "${WPATH}" | cut -c1-32)"; then
   echo "watch (directory notifications) OK"
 else

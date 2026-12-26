@@ -95,9 +95,10 @@ Use the public key printed during server setup:
 }
 ```
 
-The post-build hook pushes outputs built by Nix. The watcher also catches paths
-added through substitution, import, or other tools, and keeps failed work on
-disk for later retries.
+Both push what this machine builds, so one is enough. The post-build hook makes
+each build wait for its push and does not retry later. The watcher pushes in the
+background and keeps failed work on disk. See
+[Push resilience](push-resilience.md#what-watch-uploads) for the exact rule.
 
 ## Configure a nix-darwin client
 
@@ -253,21 +254,21 @@ See [Garbage collection](operations.md#garbage-collection) before adding rules.
 
 These options exist in both client modules.
 
-| Option                  | Default                        | Purpose                                          |
-| ----------------------- | ------------------------------ | ------------------------------------------------ |
-| `enable`                | `false`                        | Enable cache substitution.                       |
-| `package`               | tsnixcache from this flake     | Package to install and run.                      |
-| `substituters`          | `[ "http://tsnixcache" ]`      | Cache URLs added to Nix.                         |
-| `publicKey`             | Required                       | Signing key trusted for this cache.              |
-| `postBuildHook.enable`  | `false`                        | Push exact build outputs.                        |
-| `postBuildHook.to`      | `"http://tsnixcache"`          | Hook destination.                                |
-| `postBuildHook.timeout` | `"60s"`                        | Overall best-effort deadline; `"0"` disables it. |
-| `watch.enable`          | `false`                        | Discover and retry other new paths.              |
-| `watch.to`              | `"http://tsnixcache"`          | Watcher destination.                             |
-| `watch.db`              | `/nix/var/nix/db/db.sqlite`    | Database to monitor.                             |
-| `watch.storeDir`        | `/nix/store`                   | Store containing discovered paths.               |
-| `watch.stateDir`        | Platform default above         | Persistent retry state.                          |
-| `watch.pollInterval`    | Linux: `"30s"`; Darwin: `"5m"` | Polling fallback.                                |
+| Option                  | Default                        | Purpose                                           |
+| ----------------------- | ------------------------------ | ------------------------------------------------- |
+| `enable`                | `false`                        | Enable cache substitution.                        |
+| `package`               | tsnixcache from this flake     | Package to install and run.                       |
+| `substituters`          | `[ "http://tsnixcache" ]`      | Cache URLs added to Nix.                          |
+| `publicKey`             | Required                       | Signing key trusted for this cache.               |
+| `postBuildHook.enable`  | `false`                        | Push exact build outputs.                         |
+| `postBuildHook.to`      | `"http://tsnixcache"`          | Hook destination.                                 |
+| `postBuildHook.timeout` | `"60s"`                        | Overall best-effort deadline; `"0"` disables it.  |
+| `watch.enable`          | `false`                        | Push built paths in the background, with retries. |
+| `watch.to`              | `"http://tsnixcache"`          | Watcher destination.                              |
+| `watch.db`              | `/nix/var/nix/db/db.sqlite`    | Database to monitor.                              |
+| `watch.storeDir`        | `/nix/store`                   | Store containing discovered paths.                |
+| `watch.stateDir`        | Platform default above         | Persistent retry state.                           |
+| `watch.pollInterval`    | Linux: `"30s"`; Darwin: `"5m"` | Polling fallback.                                 |
 
 Add additional trusted keys through Nix:
 

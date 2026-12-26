@@ -263,6 +263,11 @@ func (p *poller) discover(ctx context.Context) error {
 
 	return p.state.Transaction(ctx, func(q *dbsqlc.Queries) error {
 		for _, path := range paths {
+			// The cursor still passes the others, so no poll reads them again.
+			if !path.Built {
+				continue
+			}
+
 			err := q.Discover(ctx, dbsqlc.DiscoverParams{Path: path.Path, SourceID: path.ID, Source: sourceIdentity(p.source)})
 			if err != nil {
 				return err

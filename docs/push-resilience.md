@@ -8,8 +8,30 @@ Choose the delivery method that matches the caller:
 | `tsnixcache push`  | A person or script needs the result now                 | Returns non-zero when any path remains undelivered |
 | `tsnixcache watch` | Delivery must survive an outage or restart              | Keeps pending work on disk and retries later       |
 
-I recommend the post-build hook for exact build outputs and the watcher as a
-fallback for paths added by other means.
+I recommend the watcher for CI and for machines that build. Use the post-build
+hook when a path must be in the cache before the build continues.
+
+## What `watch` uploads
+
+The watcher uploads build outputs, together with whatever part of their closure
+the cache lacks. It decides from the Nix database:
+
+| Path                                                 | Uploaded                  |
+| ---------------------------------------------------- | ------------------------- |
+| Built here, also fixed-output and content-addressed  | Yes                       |
+| Built on a remote builder that does not sign         | Yes                       |
+| Built on a remote builder that signs                 | No, looks like a download |
+| Copied here unsigned, and records what built it      | Yes, looks like the above |
+| Downloaded from a cache                              | Only below a built path   |
+| Derivation (`.drv`), flake input, or `nix store add` | Only below a built path   |
+| Downloaded, later rebuilt with `--rebuild`           | No                        |
+
+Use `tsnixcache push` for a path the watcher leaves out, such as a CI result that
+was downloaded instead of built.
+
+`push` and `watch` ask the cache about the top of a closure first. The cache is a
+Nix store, so when it has a path it also has everything that path refers to, and
+nothing below needs a request.
 
 ## Retry a manual push
 
@@ -47,7 +69,7 @@ are read up to 4 KiB, with one extra byte used to detect truncation.
 
 ## Keep watcher retries across restarts
 
-`watch` records discovered paths, retries, backoff, expiry, and drain progress
+`watch` records built paths, retries, backoff, expiry, and drain progress
 in a private state database. A process crash can cause a completed upload to be
 sent again, but does not lose pending work.
 
