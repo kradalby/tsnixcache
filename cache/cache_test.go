@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -2674,6 +2675,11 @@ func TestNarInfoZstdOversizedFallback(t *testing.T) {
 	sum := sha256.Sum256(body)
 	require.Equal(t, ni.FileHash, "sha256:"+nixbase32.EncodeToString(sum[:]))
 	require.Equal(t, ni.FileSize, uint64(len(body)))
+
+	code, header, _ := fetch(http.MethodGet, narURL(infos[0]))
+	require.Equal(t, http.StatusServiceUnavailable, code)
+	require.NotEmpty(t, header.Get("Retry-After"))
+	assertEmpty()
 }
 
 func TestAdvertisedZstdURLSurvivesAdmissionPressure(t *testing.T) {
@@ -2701,6 +2707,139 @@ func TestAdvertisedZstdURLSurvivesAdmissionPressure(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 	sum := sha256.Sum256(decodeZstd(t, w.Body.Bytes()))
 	require.Equal(t, infos[0].NarHash, "sha256:"+nixbase32.EncodeToString(sum[:]))
+}
+
+func requireCompression(t *testing.T, h http.Handler, pi *store.PathInfo, want string) {
+	t.Helper()
+
+	w := getBytes(t, h, narInfoURL(pi))
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Contains(t, w.Body.String(), "Compression: "+want+"\n")
+}
+
+// A client cannot fall back once it has the narinfo, so the narinfo must see
+// that a copy has no room.
+func TestNarInfoFallsBackWithoutRoom(t *testing.T) {
+	srv, infos := newZstdFixture(t, 1<<10, 2, false)
+	h := srv.Handler()
+	srv.zstdCacheLimit = 1 << 20
+	seedZstdEntry(t, srv, infos[1].NarHash, srv.zstdCacheLimit, time.Now())
+
+	// An idle copy can make way, one being read cannot.
+	requireCompression(t, h, infos[0], compressZstd)
+
+	pinned, err := srv.acquireZstd(t.Context(), infos[1])
+	require.NoError(t, err)
+	requireCompression(t, h, infos[0], compressNone)
+	pinned.Close()
+	requireCompression(t, h, infos[0], compressZstd)
+
+	// A full disk leaves only what eviction frees.
+	srv.SweepZstdCache(0)
+	srv.zstdAvail = func() uint64 { return 0 }
+
+	requireCompression(t, h, infos[0], compressNone)
+}
+
+func TestNarInfoFallsBackWhenCopiesCannotBeWritten(t *testing.T) {
+	srv, infos := newZstdFixture(t, 1<<10, 1, false)
+	h := srv.Handler()
+	requireCompression(t, h, infos[0], compressZstd)
+
+	require.NoError(t, os.RemoveAll(srv.zstdCacheDir))
+	srv.zstdAvail = func() uint64 { return math.MaxInt64 }
+
+	require.Equal(t, http.StatusInternalServerError, getBytes(t, h, narURL(infos[0])).Code)
+	requireCompression(t, h, infos[0], compressNone)
+
+	srv.zstdCacheMu.Lock()
+	srv.zstdBrokenUntil = time.Now()
+	srv.zstdCacheMu.Unlock()
+	requireCompression(t, h, infos[0], compressZstd)
+}
+
+// Nix reads every narinfo first and then downloads many NARs at once. All of
+// them must arrive, however few compression slots there are.
+func TestColdClosureDownload(t *testing.T) {
+	srv, infos := newZstdFixture(t, 1<<10, 12, false)
+	h := srv.Handler()
+
+	for _, pi := range infos {
+		requireCompression(t, h, pi, compressZstd)
+	}
+
+	for range cap(srv.zstdSem) {
+		srv.zstdSem <- struct{}{}
+	}
+
+	var group errgroup.Group
+	for _, pi := range infos {
+		group.Go(func() error {
+			assert.Equal(t, http.StatusOK, getBytes(t, h, narURL(pi)).Code)
+
+			return nil
+		})
+	}
+
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		srv.zstdCacheMu.Lock()
+		defer srv.zstdCacheMu.Unlock()
+
+		require.Len(c, srv.zstdFlights, len(infos))
+	}, 10*time.Second, time.Millisecond)
+
+	for range cap(srv.zstdSem) {
+		<-srv.zstdSem
+	}
+
+	require.NoError(t, group.Wait())
+}
+
+// The first bytes must reach the client while the copy is still being built.
+func TestColdDownloadStreams(t *testing.T) {
+	srv, infos := newZstdFixture(t, 1<<10, 1, false)
+	host := httptest.NewServer(srv.Handler())
+	t.Cleanup(host.Close)
+
+	file := filepath.Join(srv.zstdCacheDir, zstdPrefix+"1.tmp")
+	tmp, err := os.Create(file) // #nosec G304 -- private test directory.
+	require.NoError(t, err)
+
+	defer tmp.Close()
+
+	flight := &zstdFlight{started: make(chan struct{}), grew: make(chan struct{}), waiters: 1}
+
+	srv.zstdCacheMu.Lock()
+	srv.zstdFlights[infos[0].NarHash] = flight
+	srv.zstdCacheMu.Unlock()
+
+	w := &zstdWriter{srv: srv, entry: &zstdEntry{key: infos[0].NarHash, path: file}, file: tmp, flight: flight}
+	_, err = w.Write([]byte("first"))
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, host.URL+narURL(infos[0]), nil)
+	require.NoError(t, err)
+	resp, err := host.Client().Do(req)
+	require.NoError(t, err)
+
+	defer resp.Body.Close()
+
+	head := make([]byte, len("first"))
+	_, err = io.ReadFull(resp.Body, head)
+	require.NoError(t, err)
+	require.Equal(t, "first", string(head))
+
+	// A client that leaves must not keep the unfinished build's file in use.
+	cancel()
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		srv.zstdCacheMu.Lock()
+		defer srv.zstdCacheMu.Unlock()
+
+		require.Equal(c, 1, flight.waiters)
+	}, 10*time.Second, time.Millisecond)
 }
 
 // A narinfo must not send a client into the compression queue.

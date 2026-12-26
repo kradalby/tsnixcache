@@ -572,10 +572,13 @@ func (n *NarInfo) marshalSize() int {
 	size := len("StorePath: ") + len(n.StorePath) + 1 +
 		len("URL: ") + len(n.URL) + 1 +
 		len("Compression: ") + len(n.compression()) + 1 +
-		len("FileSize: ") + maxUint64Digits + 1 +
 		len("NarHash: ") + len(n.NarHash) + 1 +
 		len("NarSize: ") + maxUint64Digits + 1 +
 		len("References: ") + 1
+
+	if n.FileSize != 0 {
+		size += len("FileSize: ") + maxUint64Digits + 1
+	}
 
 	if n.FileHash != "" {
 		size += len("FileHash: ") + len(n.FileHash) + 1

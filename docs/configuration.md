@@ -182,7 +182,7 @@ system store. The module initialises it and does not need trusted-user access.
 
 ### Served compression
 
-`serveCompression = "none"` avoids first-read compression latency.
+`serveCompression = "none"` spends no CPU time on compression.
 `serveCompression = "zstd"` saves bandwidth and keeps generated compressed NARs
 in a bounded on-disk cache. A narinfo request never compresses: it reports the
 compressed hash and size only once a copy exists. The first download makes the

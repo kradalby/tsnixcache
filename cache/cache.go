@@ -79,11 +79,19 @@ const ZstdCacheSubdir = "zstd-cache"
 // the whole store here, and the idle TTL never catches up.
 const zstdCacheMaxBytes = 50 << 30 // 50 GiB
 
-// zstdWait bounds how long a compression queues for a slot before the server
-// sheds it. Shedding is the better answer: a narinfo falls back to advertising
-// the uncompressed variant, which costs the client bandwidth, where queueing
-// behind an unauthenticated flood costs it the request.
-const zstdWait = 10 * time.Second
+const (
+	// zstdWait bounds how long a compression queues for a slot, and
+	// zstdMaxPending how many do. A client that asks for a compressed NAR has
+	// already read the narinfo and has nothing to fall back to, so both leave
+	// room for several clients that each download a whole closure at once.
+	// Nix itself gives up on a silent server after five minutes.
+	zstdWait       = 2 * time.Minute
+	zstdMaxPending = 256
+
+	// zstdRetry is how long narinfos offer uncompressed NARs after a copy could
+	// not be written.
+	zstdRetry = time.Minute
+)
 
 // errZstdBusy is returned when no compression slot came free in zstdWait.
 var errZstdBusy = errors.New("cache: zstd compression queue full")
@@ -182,6 +190,7 @@ type Server struct {
 	zstdSem         chan struct{}
 	zstdOwner       *os.File
 	zstdClosed      bool
+	zstdBrokenUntil time.Time
 	zstdCloseDone   chan struct{}
 	zstdCloseErr    error
 	narWriteTimeout time.Duration
@@ -627,10 +636,8 @@ func (srv *Server) handleHeadNarInfo(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// A HEAD only answers "do you have this path" — `tsnixcache push` HEADs every
-	// path in a closure to decide what to upload, so compressing here would make
-	// a no-op push do the compression work of the whole closure. For the same
-	// reason its hit/miss counts are labelled separately from a GET's: a healthy
-	// push of new paths is thousands of misses.
+	// path in a closure to decide what to upload. Its hit/miss counts are labelled
+	// separately from a GET's: a healthy push of new paths is thousands of misses.
 	ni, err := srv.buildNarInfo(r.Context(), hash, false)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
