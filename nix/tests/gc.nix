@@ -63,6 +63,8 @@ in
           pkgs.python3
         ];
         nix.settings.experimental-features = [ "nix-command" ];
+        # Started by the script, once the paths to collect exist.
+        systemd.services.tsnixcache.wantedBy = lib.mkForce [ ];
         systemd.services.tsnixcache.serviceConfig.Environment = lib.mkForce [
           "PATH=${
             lib.makeBinPath [
@@ -82,8 +84,7 @@ in
 
     start_all()
 
-    server.wait_for_unit("tsnixcache.service")
-    server.wait_for_open_port(5000)
+    server.wait_for_unit("multi-user.target")
 
     # A collectable path: in the store, reachable from no GC root. Added
     # directly rather than built, because the VM has no nixpkgs channel.
@@ -102,6 +103,13 @@ in
     keeper = server.succeed("nix-store --add /tmp/keeper").strip()
     root = "/nix/var/nix/gcroots/tsnixcache/" + keeper.split("/")[-1][:32]
     server.succeed(f"ln -s {keeper} {root}")
+
+    # Only now start the server. A collection that overlaps the writes above
+    # misses the new path, and they hide the space it frees, so the backoff
+    # would hold the next one past this test.
+    server.succeed("systemctl start tsnixcache.service")
+    server.wait_for_unit("tsnixcache.service")
+    server.wait_for_open_port(5000)
 
     # The watcher must be ticking at all before anything below means something.
     server.wait_until_succeeds(
