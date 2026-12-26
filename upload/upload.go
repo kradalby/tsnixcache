@@ -9,8 +9,8 @@
 //
 // Paths upload in reference order (a path only after its references are present,
 // which nix-store --import requires) with bounded concurrency across independent
-// paths. Paths the server has are skipped after a cheap narinfo HEAD, which also
-// answers for everything below them.
+// paths. Paths the server has are skipped after a cheap narinfo HEAD, and so is
+// what only those paths refer to.
 package upload
 
 import (
@@ -130,16 +130,19 @@ func Closure(ctx context.Context, targetURL string, roots []string, opts Options
 		}
 	}
 
-	present := u.present(ctx, buildGraph(metas))
-	metas = slices.DeleteFunc(metas, func(m pathMeta) bool {
-		if present[m.Path] {
+	skip := u.skippable(ctx, buildGraph(metas), roots)
+
+	var needed []pathMeta
+
+	for _, m := range metas {
+		if skip[m.Path] {
 			report(Stats{Path: m.Path, NarSize: m.NarSize, Skipped: true})
+		} else {
+			needed = append(needed, m)
 		}
+	}
 
-		return present[m.Path]
-	})
-
-	stats = append(stats, u.run(ctx, metas)...)
+	stats = append(stats, u.run(ctx, needed)...)
 
 	// A root that vanished fails alone rather than dropping out unreported: the
 	// caller asked for it, and exiting 0 on a path nobody uploaded is the worst
@@ -499,83 +502,97 @@ func (u *uploader) run(ctx context.Context, metas []pathMeta) []Stats {
 	return stats
 }
 
-// present returns the paths the server has, asking from the top of the closure
-// down. The server is a Nix store, where a valid path has all its references, so
-// one answer covers everything below that path.
+// walkTimeout bounds each HEAD of the walk, because no upload starts before the
+// walk ends. The one before an upload gets the longer stall timeout.
+const walkTimeout = 10 * time.Second
+
+// skippable returns the paths that need no upload. It asks for the roots and for
+// what each missing path refers to. Anything else is only referred to by paths
+// the server has, and the server is a Nix store: it has what its own copies need.
 //
-// The first failed request ends the walk: against a dead server each one costs a
-// stall timeout. The paths not settled by then are asked for before their upload.
-func (u *uploader) present(ctx context.Context, g *graph) map[string]bool {
-	present := make(map[string]bool)
+// That says nothing about our copies. The same path built twice can refer to
+// different paths, so a hit never answers for a path that a root or a missing
+// path needs.
+//
+// The first failure ends the walk, since against a dead server each one costs a
+// timeout. What is not settled by then is asked for again before its upload.
+func (u *uploader) skippable(ctx context.Context, g *graph, roots []string) map[string]bool {
+	skip := make(map[string]bool)
 	asked := make(map[string]bool)
 
 	var level []string
 
-	for p := range g.byPath {
-		if len(g.dependents[p]) == 0 {
+	ask := func(p string) {
+		if _, ok := g.byPath[p]; ok && !asked[p] {
 			asked[p] = true
 			level = append(level, p)
 		}
 	}
 
-	for len(level) > 0 {
-		found := make([]bool, len(level))
-
-		heads, headCtx := errgroup.WithContext(ctx)
-		heads.SetLimit(max(u.jobs, 1))
-
-		for i, p := range level {
-			heads.Go(func() error {
-				var err error
-
-				found[i], err = u.headNarInfo(headCtx, hashPartOf(p))
-
-				return err
-			})
+	for _, root := range roots {
+		// nix also resolves symlinks. Which path this one became is not known here.
+		if _, ok := g.byPath[root]; !ok {
+			for p := range g.byPath {
+				ask(p)
+			}
 		}
 
-		err := heads.Wait()
+		ask(root)
+	}
 
-		var absent []string
+	for len(level) > 0 {
+		found, err := u.headAll(ctx, level)
 
-		for i, p := range level {
+		asking := level
+		level = nil
+
+		for i, p := range asking {
 			if found[i] {
-				g.markClosure(p, present)
-			} else {
-				absent = append(absent, p)
+				skip[p] = true
+
+				continue
+			}
+
+			for _, ref := range g.byPath[p].References {
+				ask(ref)
 			}
 		}
 
 		if err != nil {
-			break
-		}
-
-		level = nil
-
-		for _, p := range absent {
-			for _, ref := range g.byPath[p].References {
-				if _, ok := g.byPath[ref]; ok && !asked[ref] && !present[ref] {
-					asked[ref] = true
-					level = append(level, ref)
-				}
-			}
+			return skip
 		}
 	}
 
-	return present
+	for p := range g.byPath {
+		if !asked[p] {
+			skip[p] = true
+		}
+	}
+
+	return skip
 }
 
-// markClosure adds p and everything it references to set.
-func (g *graph) markClosure(p string, set map[string]bool) {
-	todo := []string{p}
-	for len(todo) > 0 {
-		p, todo = todo[len(todo)-1], todo[:len(todo)-1]
+// headAll asks for all paths at once and stops at the first failure.
+func (u *uploader) headAll(ctx context.Context, paths []string) ([]bool, error) {
+	found := make([]bool, len(paths))
 
-		if _, ok := g.byPath[p]; ok && !set[p] {
-			set[p] = true
-			todo = append(todo, g.byPath[p].References...)
-		}
+	heads, ctx := errgroup.WithContext(ctx)
+	heads.SetLimit(max(u.jobs, 1))
+
+	for i, p := range paths {
+		heads.Go(func() error {
+			ctx, cancel := context.WithTimeout(ctx, walkTimeout)
+			defer cancel()
+
+			var err error
+
+			found[i], err = u.headNarInfo(ctx, hashPartOf(p))
+
+			return err
+		})
 	}
+
+	return found, heads.Wait()
 }
 
 // hasFailedDep reports whether any in-closure reference of m has failed.
@@ -925,7 +942,14 @@ func (u *uploader) headNarInfo(ctx context.Context, hashPart string) (bool, erro
 	}
 	defer resp.Body.Close()
 
-	return resp.StatusCode == http.StatusOK, nil
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return true, nil
+	case http.StatusNotFound:
+		return false, nil
+	default:
+		return false, fmt.Errorf("head narinfo: %w: %s", errBadStatus, resp.Status)
+	}
 }
 
 // shortCtx bounds the presence HEAD by stallTimeout so a server that accepts the
