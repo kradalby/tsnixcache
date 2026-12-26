@@ -23,6 +23,7 @@ import (
 	"golang.org/x/sys/unix"
 	_ "modernc.org/sqlite" // SQLite driver registration.
 
+	"github.com/kradalby/tsnixcache/gcroot"
 	"github.com/kradalby/tsnixcache/gen/dbsqlc"
 )
 
@@ -40,6 +41,7 @@ var ErrBusy = errors.New("db: watcher state is already in use")
 var (
 	errPrivateDirectory = errors.New("db: state directory must have mode 0700")
 	errEmptyState       = errors.New("db: existing state is empty or uninitialized")
+	errBadMarker        = errors.New("db: not a first-start marker")
 )
 
 // DB owns a private, single-writer watcher database.
@@ -181,15 +183,20 @@ func (d *DB) Maintain(ctx context.Context) error {
 	return nil
 }
 
-// checkBaseline removes a marker left by a stop between recording the baseline
-// and finishCreate.
+// checkBaseline finds out whether the first start was finished. It removes a
+// marker left by a stop between recording the baseline and finishCreate.
 func (d *DB) checkBaseline(ctx context.Context) (*DB, error) {
-	if !d.Created {
-		return d, nil
-	}
-
 	_, err := d.Checkpoint(ctx)
 	if errors.Is(err, sql.ErrNoRows) {
+		// Nothing deletes the checkpoint, so without one and without pending
+		// work no baseline was ever recorded. Older versions left no marker.
+		pending, err := d.CountPending(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("db: inspect baseline: %w", err)
+		}
+
+		d.Created = d.Created || pending == 0
+
 		return d, nil
 	}
 
@@ -197,9 +204,11 @@ func (d *DB) checkBaseline(ctx context.Context) (*DB, error) {
 		return nil, fmt.Errorf("db: inspect baseline: %w", err)
 	}
 
-	err = d.finishCreate()
-	if err != nil {
-		return nil, err
+	if d.Created {
+		err = d.finishCreate()
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	return d, nil
@@ -239,22 +248,42 @@ func preparePath(path string) (string, error) {
 	return path, nil
 }
 
+// createMarker reaches the disk before the state does, or a power loss could keep
+// an empty state without it.
+func createMarker(marker string) error {
+	// #nosec G304 G703 -- configured path.
+	f, err := os.OpenFile(marker, os.O_CREATE|os.O_WRONLY|unix.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return err
+	}
+
+	err = errors.Join(f.Sync(), f.Close())
+	if err != nil {
+		return err
+	}
+
+	return gcroot.SyncDir(filepath.Dir(marker))
+}
+
 func createState(path, marker string) (bool, error) {
 	_, err := os.Lstat(path) // #nosec G703 -- configured path.
 	if errors.Is(err, os.ErrNotExist) {
-		err = os.WriteFile(marker, nil, 0o600) // #nosec G703 -- configured path.
+		err = createMarker(marker)
 	}
 
 	if err != nil {
 		return false, fmt.Errorf("db: create state: %w", err)
 	}
 
-	_, err = os.Lstat(marker) // #nosec G703 -- configured path.
+	info, err := os.Lstat(marker) // #nosec G703 -- configured path.
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return false, fmt.Errorf("db: create state: %w", err)
 	}
 
 	created := err == nil
+	if created && (!info.Mode().IsRegular() || info.Size() != 0) {
+		return false, fmt.Errorf("%w: %s", errBadMarker, marker)
+	}
 
 	// SQLite otherwise creates files using the process umask.
 	// #nosec G304 G703 -- configured path.
@@ -263,7 +292,7 @@ func createState(path, marker string) (bool, error) {
 		return false, fmt.Errorf("db: create state: %w", err)
 	}
 
-	info, err := f.Stat()
+	info, err = f.Stat()
 	if err != nil || !created && info.Size() == 0 {
 		_ = f.Close()
 

@@ -356,6 +356,50 @@ func TestInterruptedFirstStart(t *testing.T) {
 	}
 }
 
+// Older versions left no marker, and pending work without a checkpoint is damage.
+func TestUnfinishedStateWithoutMarker(t *testing.T) {
+	path := filepath.Join(privateDir(t), "watch.sqlite")
+
+	reopen := func() *DB {
+		d, err := Open(t.Context(), path)
+		require.NoError(t, err)
+		require.NoError(t, d.Close())
+		require.NoError(t, os.RemoveAll(path+".init"))
+
+		return d
+	}
+
+	reopen()
+	require.True(t, reopen().Created)
+
+	d, err := Open(t.Context(), path)
+	require.NoError(t, err)
+	require.NoError(t, d.Discover(t.Context(), dbsqlc.DiscoverParams{Path: "a", SourceID: 1}))
+	require.NoError(t, d.Close())
+	require.False(t, reopen().Created)
+}
+
+func TestRejectForeignMarker(t *testing.T) {
+	dir := privateDir(t)
+	path := filepath.Join(dir, "watch.sqlite")
+	other := filepath.Join(dir, "other")
+	require.NoError(t, os.WriteFile(other, []byte("keep"), 0o600))
+
+	require.NoError(t, os.Symlink(other, path+".init"))
+	_, err := Open(t.Context(), path)
+	require.Error(t, err)
+	require.NoFileExists(t, path)
+
+	require.NoError(t, os.Rename(other, path+".init"))
+	_, err = Open(t.Context(), path)
+	require.ErrorIs(t, err, errBadMarker)
+	require.NoFileExists(t, path)
+
+	got, err := os.ReadFile(path + ".init") // #nosec G304 -- test-owned temporary file.
+	require.NoError(t, err)
+	require.Equal(t, "keep", string(got))
+}
+
 func TestStateDirectoryPermissions(t *testing.T) {
 	dir := privateDir(t)
 	require.NoError(t, os.Chmod(dir, 0o755)) // #nosec G302 -- exercises refusal of public state directories.

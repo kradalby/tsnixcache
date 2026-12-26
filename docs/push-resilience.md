@@ -61,6 +61,11 @@ Keep `--state-dir` across restarts. A second watcher cannot open the same state
 at the same time. Corrupt or unsupported state fails visibly instead of starting
 with an empty queue.
 
+The error `existing state is empty or uninitialized` can also mean that an older
+version was stopped during its very first start. If this watcher never uploaded
+anything, stop it, move the state file away and start it again. Otherwise the
+state was damaged: paths registered since the last upload must be pushed by hand.
+
 ### Backoff and batch size
 
 Per-path backoff starts at 30 seconds, doubles up to 10 minutes, and adds 25%
